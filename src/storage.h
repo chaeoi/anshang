@@ -1,17 +1,21 @@
 #pragma once
 
 #include <windows.h>
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <vector>
 
 namespace fs = std::filesystem;
 
-enum class Stage { Todo, Done, Trash };
+enum class Stage : int { Todo = 0, Done = 1, Trash = 2 };
+
+struct sqlite3;
 
 struct Task {
     Stage stage;
     std::wstring text;
+    std::int64_t id = 0;
 };
 
 struct State {
@@ -33,12 +37,13 @@ public:
     Storage& operator=(const Storage&) = delete;
 
     DWORD lock();
-    bool load(State& state) const;
-    bool save(const State& state) const;
+    bool load(State& state);
+    bool save(const State& previous, State& next) const;
 
 private:
     fs::path data_;
-    fs::path temp_;
+    fs::path legacy_;
     fs::path lockPath_;
+    sqlite3* db_ = nullptr;
     HANDLE lock_ = INVALID_HANDLE_VALUE;
 };

@@ -43,12 +43,18 @@ VERSION
 sed "s/@WINDOWS_VERSION@/$year.$month.$sequence_high.$sequence_low/" \
     assets/windows/app.manifest.in > "$object_dir/app.manifest"
 
+sqlite_dir="$object_dir/sqlite"
+python3 scripts/fetch_sqlite.py "$sqlite_dir"
+"${target}-gcc" -O2 -D_WIN32_WINNT=0x0A00 -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_TEMP_STORE=3 \
+    -c "$sqlite_dir/sqlite3.c" -o "$object_dir/sqlite.o"
+
 "${target}-windres" --codepage=65001 -I src -I assets/windows -I "$object_dir" \
     assets/windows/app.rc "$object_dir/app-res.o"
 "${target}-g++" -std=c++17 -O2 -Wall -Wextra -Wpedantic -Wno-missing-field-initializers \
     -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 \
-    -municode -mwindows -static -s \
-    src/main.cpp src/storage.cpp src/font.cpp src/painter.cpp "$object_dir/app-res.o" \
+    -I "$sqlite_dir" -municode -mwindows -static -s \
+    src/main.cpp src/storage.cpp src/settings.cpp src/font.cpp src/painter.cpp \
+    "$object_dir/app-res.o" "$object_dir/sqlite.o" \
     -o "$portable_dir/Anshang.exe" -lgdiplus -lgdi32 -lshell32 -lcomctl32
 
 printf 'Built %s (%s)\n' "$portable_dir/Anshang.exe" "$version"

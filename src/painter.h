@@ -6,7 +6,7 @@
 #include <gdiplus.h>
 #include <string>
 
-enum class Icon { Square, Bin, Restore, Plus };
+enum class Icon { Square, Checked, Bin, Plus };
 
 class Painter {
 public:

@@ -1,14 +1,15 @@
 #pragma once
 
 #include <windows.h>
-#include <optional>
+#include <set>
 #include <string>
 
 class Font {
 public:
     explicit Font(const std::wstring& family);
-    HFONT create(int pixels, int weight = FW_NORMAL) const;
-    std::optional<std::wstring> choose(HINSTANCE instance, HWND owner) const;
+    HFONT create(int pixels, int weight = FW_NORMAL, bool strikeout = false) const;
+    const std::wstring& family() const { return family_; }
+    static std::set<std::wstring> installedFamilies();
     void setFamily(const std::wstring& family);
 
 private:

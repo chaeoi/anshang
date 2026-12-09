@@ -1,6 +1,6 @@
 # 构建与发布
 
-在 Linux 上用 Bash、Python 3 和 x64 MinGW-w64 构建 Windows 便携版。Ubuntu 可安装 `g++-mingw-w64-x86-64-posix` 获得交叉编译工具链。
+在 Linux 上用 Bash、Python 3 和 x64 MinGW-w64 构建 Windows 便携版。Ubuntu 可安装 `g++-mingw-w64-x86-64-posix` 获得交叉编译工具链。 首次构建会从 SQLite 官网下载固定版本的源码并校验哈希。
 
 ```bash
 bash scripts/build.sh

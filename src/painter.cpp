@@ -105,7 +105,9 @@ void Painter::icon(Icon icon, RECT area, int size, COLORREF rgb) {
 
     switch (icon) {
     case Icon::Square:
+    case Icon::Checked:
         graphics.DrawRectangle(&pen, 5, 5, 14, 14);
+        if (icon == Icon::Checked) lines({{8, 12}, {11, 15}, {16, 9}});
         break;
     case Icon::Bin:
         line(4, 7, 20, 7);
@@ -113,10 +115,6 @@ void Painter::icon(Icon icon, RECT area, int size, COLORREF rgb) {
         lines({{6, 8}, {7, 20}, {17, 20}, {18, 8}});
         line(10.5f, 11, 10.5f, 17);
         line(13.5f, 11, 13.5f, 17);
-        break;
-    case Icon::Restore:
-        graphics.DrawArc(&pen, 5, 6, 14, 14, 220, 295);
-        lines({{5, 5}, {5, 11}, {11, 11}});
         break;
     case Icon::Plus:
         line(5, 12, 19, 12);
