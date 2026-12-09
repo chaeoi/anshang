@@ -18,7 +18,7 @@ struct Task {
     std::int64_t id = 0;
 };
 
-struct State {
+struct PanelSettings {
     int x = CW_USEDEFAULT;
     int y = CW_USEDEFAULT;
     bool topmost = false;
@@ -26,6 +26,9 @@ struct State {
     bool hover = false;
     bool darkText = false;
     std::wstring fontFamily;
+};
+
+struct State : PanelSettings {
     std::vector<Task> tasks;
 };
 
@@ -38,7 +41,11 @@ public:
 
     DWORD lock();
     bool load(State& state);
-    bool save(const State& previous, State& next) const;
+    bool savePanel(const PanelSettings& panel) const;
+    bool add(Task& task) const;
+    bool setStage(std::int64_t id, Stage stage) const;
+    bool erase(std::int64_t id) const;
+    bool emptyTrash() const;
 
 private:
     fs::path data_;

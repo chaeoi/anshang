@@ -2,11 +2,10 @@
 
 #include <windows.h>
 #include <cstdint>
-#include <objidl.h>
-#include <gdiplus.h>
-#include <string>
+#include <string_view>
+#include <vector>
 
-enum class Icon { Square, Checked, Bin, Plus };
+enum class Icon { Square, Checked, Plus };
 
 class Painter {
 public:
@@ -15,24 +14,35 @@ public:
     Painter(const Painter&) = delete;
     Painter& operator=(const Painter&) = delete;
 
-    int measure(HFONT font, const std::wstring& value, int width);
-    void text(HFONT font, const std::wstring& value, RECT area, UINT format, COLORREF color, const RECT* viewport = nullptr);
-    void icon(Icon icon, RECT area, int size, COLORREF color);
-    void fill(RECT area, COLORREF color, int alpha);
-    void present(HWND window);
     bool ready() const { return canvas_ && mask_; }
+    bool fits(int width, int height) const { return width_ == width && height_ == height; }
+    void clear();
+    void text(HFONT font, std::wstring_view value, RECT area, UINT format, COLORREF color);
+    void icon(Icon icon, RECT area, int size, COLORREF color);
+    void hitArea(RECT area);
+    void present(HWND window);
 
 private:
-    int width_;
-    int height_;
-    HDC canvasDC_;
-    HDC maskDC_;
-    HBITMAP canvas_ = nullptr;
-    HBITMAP mask_ = nullptr;
-    HGDIOBJ oldCanvas_ = nullptr;
-    HGDIOBJ oldMask_ = nullptr;
+    struct Ink {
+        RECT area;
+        COLORREF color;
+    };
+    struct Glyph {
+        Icon icon;
+        RECT area;
+        int size;
+        COLORREF color;
+    };
+
+    int width_, height_;
+    HDC canvasDC_, maskDC_;
+    HBITMAP canvas_ = nullptr, mask_ = nullptr;
+    HGDIOBJ oldCanvas_ = nullptr, oldMask_ = nullptr;
     uint32_t* image_ = nullptr;
     uint32_t* coverage_ = nullptr;
+    std::vector<Ink> inks_;
+    std::vector<Glyph> glyphs_;
 
-    void blend(RECT area, COLORREF color, int alpha);
+    void blendInk(const Ink& ink);
+    void paintGlyphs();
 };

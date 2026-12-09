@@ -4,7 +4,6 @@
 #include <fstream>
 #include <sstream>
 #include <string_view>
-#include <unordered_map>
 
 namespace {
 constexpr std::string_view signature = "DesktopTodo 1";
@@ -146,56 +145,6 @@ int databaseNumber(sqlite3* db, const char* sql) {
     return query.ready() && query.step() == SQLITE_ROW ? static_cast<int>(query.number(0)) : -1;
 }
 
-bool writeState(sqlite3* db, const State& previous, State& next) {
-    Statement panel(db, R"sql(
-        UPDATE panel_settings SET x = ?1, y = ?2, topmost = ?3, locked = ?4,
-            hover_reveal = ?5, dark_text = ?6, font_family = ?7
-        WHERE id = 1 AND (x, y, topmost, locked, hover_reveal, dark_text, font_family)
-            IS NOT (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-    )sql");
-    if (!panel.ready() || !panel.bind(1, next.x) || !panel.bind(2, next.y) ||
-        !panel.bind(3, next.topmost) || !panel.bind(4, next.locked) || !panel.bind(5, next.hover) ||
-        !panel.bind(6, next.darkText) || !panel.bind(7, next.fontFamily) || !panel.done()) return false;
-
-    std::unordered_map<std::int64_t, const Task*> prior;
-    for (const auto& task : previous.tasks) prior.emplace(task.id, &task);
-    Statement insert(db, R"sql(
-        INSERT INTO tasks (title, status, sort_order, completed_at, trashed_at)
-        VALUES (?1, ?2, (SELECT coalesce(max(sort_order), 0) + 1 FROM tasks),
-                CASE WHEN ?2 <> 0 THEN unixepoch() END, CASE WHEN ?2 = 2 THEN unixepoch() END)
-    )sql");
-    Statement update(db, R"sql(
-        UPDATE tasks SET title = ?1, status = ?2, updated_at = unixepoch(),
-            sort_order = CASE WHEN status <> ?2
-                THEN (SELECT coalesce(max(sort_order), 0) + 1 FROM tasks) ELSE sort_order END,
-            completed_at = CASE WHEN ?2 <> 0 THEN coalesce(completed_at, unixepoch()) END,
-            trashed_at = CASE WHEN ?2 = 2 THEN coalesce(trashed_at, unixepoch()) END
-        WHERE id = ?3
-    )sql");
-    Statement remove(db, "DELETE FROM tasks WHERE id = ?1 AND status = 2");
-    if (!insert.ready() || !update.ready() || !remove.ready()) return false;
-
-    for (auto& task : next.tasks) {
-        const auto status = static_cast<int>(task.stage);
-        if (!task.id) {
-            if (!insert.bind(1, task.text) || !insert.bind(2, status) || !insert.done()) return false;
-            task.id = sqlite3_last_insert_rowid(db);
-            continue;
-        }
-        const auto found = prior.find(task.id);
-        if (found == prior.end()) return false;
-        const auto& old = *found->second;
-        if (old.stage != task.stage || old.text != task.text) {
-            if (!update.bind(1, task.text) || !update.bind(2, status) ||
-                !update.bind(3, task.id) || !update.done() || sqlite3_changes(db) != 1) return false;
-        }
-        prior.erase(found);
-    }
-    for (const auto& item : prior) {
-        if (!remove.bind(1, item.first) || !remove.done() || sqlite3_changes(db) != 1) return false;
-    }
-    return true;
-}
 }
 
 Storage::Storage(const fs::path& folder)
@@ -229,7 +178,9 @@ bool Storage::load(State& state) {
         if (!loadLegacy(legacy_, imported)) return false;
         Transaction create(db_);
         if (!create.ready() || !execute(db_, "PRAGMA encoding = 'UTF-8'") || !execute(db_, schema) ||
-            !writeState(db_, State{}, imported) || !create.commit()) return false;
+            !savePanel(imported)) return false;
+        for (auto& task : imported.tasks) if (!add(task)) return false;
+        if (!create.commit()) return false;
     } else if (owner != applicationId || version != schemaVersion) {
         return false;
     }
@@ -258,7 +209,47 @@ bool Storage::load(State& state) {
     return true;
 }
 
-bool Storage::save(const State& previous, State& next) const {
-    Transaction change(db_);
-    return change.ready() && writeState(db_, previous, next) && change.commit();
+bool Storage::savePanel(const PanelSettings& next) const {
+    Statement panel(db_, R"sql(
+        UPDATE panel_settings SET x = ?1, y = ?2, topmost = ?3, locked = ?4,
+            hover_reveal = ?5, dark_text = ?6, font_family = ?7
+        WHERE id = 1 AND (x, y, topmost, locked, hover_reveal, dark_text, font_family)
+            IS NOT (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+    )sql");
+    return panel.ready() && panel.bind(1, next.x) && panel.bind(2, next.y) &&
+           panel.bind(3, next.topmost) && panel.bind(4, next.locked) && panel.bind(5, next.hover) &&
+           panel.bind(6, next.darkText) && panel.bind(7, next.fontFamily) && panel.done();
+}
+
+bool Storage::add(Task& task) const {
+    Statement insert(db_, R"sql(
+        INSERT INTO tasks (title, status, sort_order, completed_at, trashed_at)
+        VALUES (?1, ?2, (SELECT coalesce(max(sort_order), 0) + 1 FROM tasks),
+                CASE WHEN ?2 <> 0 THEN unixepoch() END, CASE WHEN ?2 = 2 THEN unixepoch() END)
+    )sql");
+    if (!insert.ready() || !insert.bind(1, task.text) ||
+        !insert.bind(2, static_cast<int>(task.stage)) || !insert.done()) return false;
+    task.id = sqlite3_last_insert_rowid(db_);
+    return true;
+}
+
+bool Storage::setStage(std::int64_t id, Stage stage) const {
+    Statement change(db_, R"sql(
+        UPDATE tasks SET status = ?2, updated_at = unixepoch(),
+            sort_order = (SELECT coalesce(max(sort_order), 0) + 1 FROM tasks),
+            completed_at = CASE WHEN ?2 <> 0 THEN coalesce(completed_at, unixepoch()) END,
+            trashed_at = CASE WHEN ?2 = 2 THEN unixepoch() END
+        WHERE id = ?1 AND status <> ?2
+    )sql");
+    return change.ready() && change.bind(1, id) && change.bind(2, static_cast<int>(stage)) &&
+           change.done() && sqlite3_changes(db_) == 1;
+}
+
+bool Storage::erase(std::int64_t id) const {
+    Statement remove(db_, "DELETE FROM tasks WHERE id = ?1 AND status = 2");
+    return remove.ready() && remove.bind(1, id) && remove.done() && sqlite3_changes(db_) == 1;
+}
+
+bool Storage::emptyTrash() const {
+    return execute(db_, "DELETE FROM tasks WHERE status = 2");
 }

@@ -1,29 +1,33 @@
 #include "painter.h"
 
+#include <objidl.h>
+#include <gdiplus.h>
 #include <algorithm>
 
 Painter::Painter(int width, int height) : width_(width), height_(height),
     canvasDC_(CreateCompatibleDC(nullptr)), maskDC_(CreateCompatibleDC(nullptr)) {
+    if (!canvasDC_ || !maskDC_) return;
+
     BITMAPINFO info{};
     info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     info.bmiHeader.biWidth = width;
     info.bmiHeader.biHeight = -height;
     info.bmiHeader.biPlanes = 1;
     info.bmiHeader.biBitCount = 32;
-    if (!canvasDC_ || !maskDC_) return;
 
-    void* data = nullptr;
-    canvas_ = CreateDIBSection(canvasDC_, &info, DIB_RGB_COLORS, &data, nullptr, 0);
-    image_ = static_cast<uint32_t*>(data);
-    mask_ = CreateDIBSection(maskDC_, &info, DIB_RGB_COLORS, &data, nullptr, 0);
-    coverage_ = static_cast<uint32_t*>(data);
+    void* bits = nullptr;
+    canvas_ = CreateDIBSection(canvasDC_, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    image_ = static_cast<uint32_t*>(bits);
+    mask_ = CreateDIBSection(maskDC_, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    coverage_ = static_cast<uint32_t*>(bits);
     if (!ready()) return;
 
     oldCanvas_ = SelectObject(canvasDC_, canvas_);
     oldMask_ = SelectObject(maskDC_, mask_);
-    std::fill_n(image_, static_cast<size_t>(width) * height, 0);
     SetBkMode(maskDC_, TRANSPARENT);
     SetTextColor(maskDC_, RGB(255, 255, 255));
+    inks_.reserve(18);
+    glyphs_.reserve(16);
 }
 
 Painter::~Painter() {
@@ -35,95 +39,90 @@ Painter::~Painter() {
     if (maskDC_) DeleteDC(maskDC_);
 }
 
-int Painter::measure(HFONT font, const std::wstring& value, int width) {
-    RECT bounds{0, 0, width, 0};
+void Painter::clear() {
+    const auto pixels = static_cast<size_t>(width_) * height_;
+    std::fill_n(image_, pixels, 0);
+    std::fill_n(coverage_, pixels, 0);
+    inks_.clear();
+    glyphs_.clear();
+}
+
+void Painter::text(HFONT font, std::wstring_view value, RECT area, UINT format, COLORREF color) {
     const auto old = SelectObject(maskDC_, font);
-    DrawTextW(maskDC_, value.c_str(), static_cast<int>(value.size()), &bounds,
-              DT_CALCRECT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);
+    DrawTextW(maskDC_, value.data(), static_cast<int>(value.size()), &area, format | DT_NOPREFIX);
     SelectObject(maskDC_, old);
-    return bounds.bottom;
+
+    const RECT surface{0, 0, width_, height_};
+    RECT clip{};
+    if (IntersectRect(&clip, &area, &surface)) inks_.push_back({clip, color});
 }
 
-void Painter::text(HFONT font, const std::wstring& value, RECT area, UINT format, COLORREF color, const RECT* viewport) {
+void Painter::hitArea(RECT area) {
     const RECT surface{0, 0, width_, height_};
-    RECT clip;
+    RECT clip{};
     if (!IntersectRect(&clip, &area, &surface)) return;
-    if (viewport && !IntersectRect(&clip, &clip, viewport)) return;
-    const int saved = SaveDC(maskDC_);
-    IntersectClipRect(maskDC_, clip.left, clip.top, clip.right, clip.bottom);
-    PatBlt(maskDC_, clip.left, clip.top, clip.right - clip.left, clip.bottom - clip.top, BLACKNESS);
-    SelectObject(maskDC_, font);
-    DrawTextW(maskDC_, value.c_str(), static_cast<int>(value.size()), &area, format | DT_NOPREFIX);
-    RestoreDC(maskDC_, saved);
-    GdiFlush();
-    blend(clip, color, -1);
+    for (int y = clip.top; y < clip.bottom; ++y) {
+        auto* row = image_ + y * width_;
+        std::fill(row + clip.left, row + clip.right, 0x01000000u);
+    }
 }
 
-void Painter::fill(RECT area, COLORREF color, int alpha) {
-    const RECT surface{0, 0, width_, height_};
-    RECT clip;
-    if (IntersectRect(&clip, &area, &surface)) blend(clip, color, alpha);
-}
-
-void Painter::blend(RECT area, COLORREF color, int alpha) {
-    const int r = GetRValue(color), g = GetGValue(color), b = GetBValue(color);
-    for (int y = area.top; y < area.bottom; ++y) {
-        for (int x = area.left; x < area.right; ++x) {
+void Painter::blendInk(const Ink& ink) {
+    const int r = GetRValue(ink.color), g = GetGValue(ink.color), b = GetBValue(ink.color);
+    for (int y = ink.area.top; y < ink.area.bottom; ++y) {
+        for (int x = ink.area.left; x < ink.area.right; ++x) {
             const auto i = y * width_ + x;
-            const int a = alpha < 0 ? (coverage_[i] & 255) : alpha;
-            if (a == 0) continue;
+            const uint32_t alpha = coverage_[i] & 255;
+            if (!alpha) continue;
 
-            const uint32_t pixel = image_[i];
-            const int inverse = 255 - a;
-            const auto channel = [&](int src, int shift) -> uint32_t {
-                return (src * a + ((pixel >> shift) & 255) * inverse + 127) / 255;
-            };
-            image_[i] = (channel(255, 24) << 24) | (channel(r, 16) << 16) |
-                        (channel(g, 8) << 8) | channel(b, 0);
+            const uint32_t a = alpha + ((image_[i] >> 24) && alpha < 128 ? 1 : 0);
+            image_[i] = (a << 24) | (((r * alpha + 127) / 255) << 16) |
+                        (((g * alpha + 127) / 255) << 8) | ((b * alpha + 127) / 255);
         }
     }
 }
 
 void Painter::icon(Icon icon, RECT area, int size, COLORREF rgb) {
+    glyphs_.push_back({icon, area, size, rgb});
+}
+
+void Painter::paintGlyphs() {
     using namespace Gdiplus;
     Bitmap bitmap(width_, height_, width_ * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE*>(image_));
     Graphics graphics(&bitmap);
     graphics.SetSmoothingMode(SmoothingModeAntiAlias);
-    graphics.TranslateTransform((area.left + area.right - size) / 2.0f, (area.top + area.bottom - size) / 2.0f);
-    graphics.ScaleTransform(size / 24.0f, size / 24.0f);
-    const Color color(255, GetRValue(rgb), GetGValue(rgb), GetBValue(rgb));
-    Pen pen(color, 1.65f);
-    pen.SetStartCap(LineCapRound);
-    pen.SetEndCap(LineCapRound);
-    pen.SetLineJoin(LineJoinRound);
-    auto line = [&](float x1, float y1, float x2, float y2) {
-        graphics.DrawLine(&pen, x1, y1, x2, y2);
-    };
-    auto lines = [&](std::initializer_list<PointF> points) {
-        graphics.DrawLines(&pen, points.begin(), static_cast<INT>(points.size()));
-    };
+    for (const auto& glyph : glyphs_) {
+        const auto& area = glyph.area;
+        const float scale = glyph.size / 24.0f;
+        graphics.ResetTransform();
+        graphics.TranslateTransform((area.left + area.right - glyph.size) / 2.0f,
+                                    (area.top + area.bottom - glyph.size) / 2.0f);
+        graphics.ScaleTransform(scale, scale);
 
-    switch (icon) {
-    case Icon::Square:
-    case Icon::Checked:
-        graphics.DrawRectangle(&pen, 5, 5, 14, 14);
-        if (icon == Icon::Checked) lines({{8, 12}, {11, 15}, {16, 9}});
-        break;
-    case Icon::Bin:
-        line(4, 7, 20, 7);
-        lines({{9, 7}, {9, 4}, {15, 4}, {15, 7}});
-        lines({{6, 8}, {7, 20}, {17, 20}, {18, 8}});
-        line(10.5f, 11, 10.5f, 17);
-        line(13.5f, 11, 13.5f, 17);
-        break;
-    case Icon::Plus:
-        line(5, 12, 19, 12);
-        line(12, 5, 12, 19);
-        break;
+        const Color color(255, GetRValue(glyph.color), GetGValue(glyph.color), GetBValue(glyph.color));
+        Pen pen(color, 1.65f);
+        pen.SetStartCap(LineCapRound);
+        pen.SetEndCap(LineCapRound);
+        pen.SetLineJoin(LineJoinRound);
+        if (glyph.icon == Icon::Plus) {
+            graphics.DrawLine(&pen, 5, 12, 19, 12);
+            graphics.DrawLine(&pen, 12, 5, 12, 19);
+        } else {
+            graphics.DrawRectangle(&pen, 4, 4, 16, 16);
+            if (glyph.icon == Icon::Checked) {
+                const Point points[]{{7, 12}, {11, 16}, {17, 8}};
+                graphics.DrawLines(&pen, points, 3);
+            }
+        }
     }
 }
 
 void Painter::present(HWND window) {
+    // All text is drawn to the reusable mask before the CPU reads any pixels.
+    GdiFlush();
+    for (const auto& ink : inks_) blendInk(ink);
+    paintGlyphs();
+
     SIZE size{width_, height_};
     POINT source{0, 0};
     BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};

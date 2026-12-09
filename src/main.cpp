@@ -8,21 +8,21 @@
 #include <shellapi.h>
 #include <windowsx.h>
 #include <algorithm>
-#include <cwctype>
+#include <memory>
+#include <objidl.h>
+#include <gdiplus.h>
 #include <optional>
-#include <string_view>
 
 namespace {
 constexpr wchar_t title[] = L"案上";
 constexpr wchar_t windowClass[] = L"Anshang.Portable";
-constexpr int windowWidth = 352, windowHeight = 376;
-constexpr int margin = 24, taskLeft = 57, listTop = 62, listBottom = 340;
-constexpr int discardLeft = 301;
+constexpr int windowWidth = 352, listTop = 58, rowHeight = 26;
+constexpr int margin = 24, taskLeft = 56, visibleLimit = 15;
 constexpr UINT trayMessage = WM_APP + 1;
 constexpr UINT_PTR hoverTimer = 1;
 
 enum class Action : UINT {
-    Move = 1, Top, Lock, Add, ToggleTask, Discard, Settings, Show, Exit
+    Move = 1, Top, Lock, Add, ToggleTask, Details, Settings, Show, Exit
 };
 
 struct Button {
@@ -32,60 +32,8 @@ struct Button {
 };
 
 struct Palette {
-    COLORREF text, quiet, accent, danger;
+    COLORREF text, quiet, accent;
 };
-
-struct Row {
-    size_t index;
-    int top;
-    int height;
-};
-
-struct Editor {
-    std::wstring value;
-    const Font* font;
-    HFONT editFont = nullptr;
-};
-
-BOOL CALLBACK setControlFont(HWND control, LPARAM font) {
-    SendMessageW(control, WM_SETFONT, static_cast<WPARAM>(font), TRUE);
-    return TRUE;
-}
-
-INT_PTR CALLBACK addDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
-    if (message == WM_INITDIALOG) {
-        auto* editor = reinterpret_cast<Editor*>(lParam);
-        SetWindowLongPtrW(dialog, DWLP_USER, lParam);
-        editor->editFont = editor->font->create(MulDiv(17, GetDpiForWindow(dialog), 96));
-        EnumChildWindows(dialog, setControlFont, reinterpret_cast<LPARAM>(editor->editFont));
-        SetFocus(GetDlgItem(dialog, IDC_TASK));
-        SendDlgItemMessageW(dialog, IDC_TASK, EM_SETLIMITTEXT, 500, 0);
-        EnableWindow(GetDlgItem(dialog, IDOK), FALSE);
-        return FALSE;
-    }
-    if (message != WM_COMMAND) return FALSE;
-    const int command = LOWORD(wParam);
-    if (command == IDCANCEL) {
-        EndDialog(dialog, IDCANCEL);
-        return TRUE;
-    }
-    if (command != IDOK && (command != IDC_TASK || HIWORD(wParam) != EN_CHANGE)) return FALSE;
-    auto* editor = reinterpret_cast<Editor*>(GetWindowLongPtrW(dialog, DWLP_USER));
-    wchar_t input[501]{};
-    GetDlgItemTextW(dialog, IDC_TASK, input, static_cast<int>(std::size(input)));
-    std::wstring_view value(input);
-    while (!value.empty() && std::iswspace(value.front())) value.remove_prefix(1);
-    while (!value.empty() && std::iswspace(value.back())) value.remove_suffix(1);
-    EnableWindow(GetDlgItem(dialog, IDOK), !value.empty());
-    if (command == IDOK && !value.empty()) {
-        editor->value = value;
-        std::replace_if(editor->value.begin(), editor->value.end(),
-                        [](wchar_t c) { return c == L'\t' || c == L'\r' || c == L'\n'; }, L' ');
-        if (editor->value.back() >= 0xd800 && editor->value.back() <= 0xdbff) editor->value.pop_back();
-        if (!editor->value.empty()) EndDialog(dialog, IDOK);
-    }
-    return TRUE;
-}
 
 class App {
 public:
@@ -106,24 +54,25 @@ private:
     NOTIFYICONDATAW tray_{};
     HICON trayIcon_ = nullptr;
     HFONT heading_ = nullptr, body_ = nullptr, completed_ = nullptr, small_ = nullptr;
-    std::vector<Row> rows_;
+    std::unique_ptr<Painter> surface_;
+    std::vector<size_t> visibleRows_;
     std::vector<Button> buttons_;
-    std::optional<Button> hot_, pressed_, focus_;
+    std::optional<Button> pressed_;
     POINT dragOffset_{};
     bool dragging_ = false;
-    bool tracking_ = false;
-    bool rowsDirty_ = true;
-    int contentHeight_ = 0;
-    int scroll_ = 0;
-    int wheel_ = 0;
+    bool overflow_ = false;
+    int rowPitch_ = 0;
+    int panelHeight_ = 0;
     int modal_ = 0;
     ULONGLONG revealUntil_ = 0;
 
     int dip(int value) const { return MulDiv(value, dpi_, 96); }
     RECT area(int x, int y, int w, int h) const { return {dip(x), dip(y), dip(x + w), dip(y + h)}; }
-    bool commit(State next);
+    bool savePanel(PanelSettings next);
+    bool saveError();
     void render();
-    void rebuildRows(Painter& paint);
+    void collectVisibleRows();
+    void sizePanel();
     void invoke(Button button);
     bool updateSetting(Setting setting, size_t index, const std::wstring& family);
     void refreshPanel();
@@ -137,8 +86,6 @@ private:
     void place(int x, int y);
     bool savePosition();
     void setDpi(UINT dpi);
-    void scrollBy(int delta);
-    void trackMouse(POINT pt);
     std::optional<Button> buttonAt(POINT pt) const;
     LRESULT dispatch(UINT message, WPARAM wParam, LPARAM lParam);
 };
@@ -166,9 +113,11 @@ bool App::open() {
     if (!RegisterClassExW(&wc)) return false;
     trayRestart_ = RegisterWindowMessageW(L"TaskbarCreated");
     if (!CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, windowClass, title, WS_POPUP,
-                         0, 0, windowWidth, windowHeight, nullptr, nullptr, instance_, this)) return false;
+                         0, 0, windowWidth, listTop + rowHeight + 8, nullptr, nullptr, instance_, this)) return false;
 
     setDpi(GetDpiForWindow(hwnd_));
+    collectVisibleRows();
+    sizePanel();
     place(state_.x, state_.y);
     RECT bounds{};
     GetWindowRect(hwnd_, &bounds);
@@ -199,8 +148,7 @@ void App::setDpi(UINT dpi) {
     body_ = font_.create(dip(18));
     completed_ = font_.create(dip(18), FW_NORMAL, true);
     small_ = font_.create(dip(16));
-    rowsDirty_ = true;
-    scroll_ = 0;
+    sizePanel();
 }
 
 void App::place(int x, int y) {
@@ -219,9 +167,9 @@ void App::place(int x, int y) {
         y = work.top + dip(44);
     }
     x = std::clamp<int>(x, work.left, std::max<LONG>(work.left, work.right - dip(windowWidth)));
-    y = std::clamp<int>(y, work.top, std::max<LONG>(work.top, work.bottom - dip(windowHeight)));
+    y = std::clamp<int>(y, work.top, std::max<LONG>(work.top, work.bottom - panelHeight_));
     const UINT priorDpi = dpi_;
-    SetWindowPos(hwnd_, nullptr, x, y, dip(windowWidth), dip(windowHeight), SWP_NOACTIVATE | SWP_NOZORDER);
+    SetWindowPos(hwnd_, nullptr, x, y, dip(windowWidth), panelHeight_, SWP_NOACTIVATE | SWP_NOZORDER);
     if (priorDpi != dpi_) place(originalX, originalY);
 }
 
@@ -231,19 +179,21 @@ bool App::savePosition() {
     place(bounds.left, bounds.top);
     GetWindowRect(hwnd_, &bounds);
     if (bounds.left == state_.x && bounds.top == state_.y) return true;
-    State next = state_;
+    PanelSettings next = state_;
     next.x = bounds.left;
     next.y = bounds.top;
-    if (commit(std::move(next))) return true;
+    if (savePanel(std::move(next))) return true;
     place(state_.x, state_.y);
     return false;
 }
 
-bool App::commit(State next) {
-    if (storage_.save(state_, next)) {
-        state_ = std::move(next);
-        return true;
-    }
+bool App::savePanel(PanelSettings next) {
+    if (!storage_.savePanel(next)) return saveError();
+    static_cast<PanelSettings&>(state_) = std::move(next);
+    return true;
+}
+
+bool App::saveError() {
     ++modal_;
     MessageBoxW(hwnd_, L"无法保存 data\\anshang.db。请检查软件目录的写入权限和磁盘空间后再试。",
                 title, MB_ICONERROR | MB_OK);
@@ -282,7 +232,6 @@ void App::syncLock() {
     if (state_.locked) {
         dragging_ = false;
         pressed_.reset();
-        wheel_ = 0;
         if (GetCapture() == hwnd_) ReleaseCapture();
         if (GetFocus() == hwnd_) SetFocus(nullptr);
     }
@@ -320,115 +269,100 @@ void App::pollHover() {
     if (PtInRect(&bounds, point)) {
         if (!visible && (state_.topmost || isDesktop(point))) ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
     } else if (visible) {
-        focus_.reset();
-        hot_.reset();
         ShowWindow(hwnd_, SW_HIDE);
-        render();
     }
 }
 
-void App::rebuildRows(Painter& paint) {
-    rowsDirty_ = false;
-    rows_.clear();
-    contentHeight_ = 0;
-    const int available = dip(discardLeft - 7) - dip(taskLeft);
+void App::collectVisibleRows() {
+    visibleRows_.clear();
+    overflow_ = false;
     const auto append = [&](size_t index) {
-        const auto& task = state_.tasks[index];
-        const int height = std::max(dip(38), paint.measure(body_, task.text, available) + dip(12));
-        rows_.push_back({index, contentHeight_, height});
-        contentHeight_ += height;
+        if (visibleRows_.size() == visibleLimit) {
+            overflow_ = true;
+            return false;
+        }
+        visibleRows_.push_back(index);
+        return true;
     };
     for (size_t i = state_.tasks.size(); i > 0; --i) {
-        if (state_.tasks[i - 1].stage == Stage::Todo) append(i - 1);
+        if (state_.tasks[i - 1].stage == Stage::Todo && !append(i - 1)) return;
     }
     for (size_t i = 0; i < state_.tasks.size(); ++i) {
-        if (state_.tasks[i].stage == Stage::Done) append(i);
+        if (state_.tasks[i].stage == Stage::Done && !append(i)) return;
     }
+}
+
+void App::sizePanel() {
+    const auto monitor = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO limits{sizeof(limits)};
+    const int count = std::max(1, static_cast<int>(visibleRows_.size()) + overflow_);
+    rowPitch_ = dip(rowHeight);
+    if (GetMonitorInfoW(monitor, &limits)) {
+        const int room = limits.rcWork.bottom - limits.rcWork.top - dip(listTop + 8);
+        rowPitch_ = std::min(rowPitch_, std::max(1, room / count));
+    }
+    panelHeight_ = dip(listTop + 8) + count * rowPitch_;
 }
 
 void App::render() {
     if (!body_) return;
-    Painter paint(dip(windowWidth), dip(windowHeight));
-    if (!paint.ready()) return;
-    if (rowsDirty_) rebuildRows(paint);
+    sizePanel();
+    if (!surface_ || !surface_->fits(dip(windowWidth), panelHeight_)) {
+        surface_ = std::make_unique<Painter>(dip(windowWidth), panelHeight_);
+    }
+    if (!surface_->ready()) return;
+    auto& paint = *surface_;
+    paint.clear();
     buttons_.clear();
     const Palette colors = state_.darkText
-        ? Palette{RGB(35, 37, 34), RGB(85, 82, 76), RGB(112, 74, 30), RGB(135, 57, 48)}
-        : Palette{RGB(245, 241, 233), RGB(206, 203, 195), RGB(241, 216, 173), RGB(246, 192, 178)};
-
-    // A 1/255 alpha hit area keeps the controls clickable within the layered window.
-    auto button = [&](Action action, RECT rect, size_t index = 0) {
-        if (state_.locked) return false;
-        buttons_.push_back({action, rect, index});
-        paint.fill(rect, 0, 1);
-        if (matches(focus_, buttons_.back())) {
-            paint.fill({rect.left + dip(5), rect.bottom - dip(2), rect.right - dip(5), rect.bottom}, colors.accent, 255);
-        }
-        return matches(hot_, buttons_.back());
+        ? Palette{RGB(35, 37, 34), RGB(85, 82, 76), RGB(112, 74, 30)}
+        : Palette{RGB(245, 241, 233), RGB(206, 203, 195), RGB(241, 216, 173)};
+    const auto button = [&](Action action, RECT hit, size_t index = 0) {
+        if (state_.locked) return;
+        buttons_.push_back({action, hit, index});
+        paint.hitArea(hit);
     };
 
-    constexpr UINT centeredLine = DT_SINGLELINE | DT_VCENTER;
-    const RECT heading = area(margin, 11, 122, 46);
+    constexpr UINT centeredLine = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
+    const RECT heading = area(margin, 13, 69, 42);
     button(Action::Move, heading);
     paint.text(heading_, title, heading, centeredLine, colors.text);
 
-    const bool adding = button(Action::Add, area(221, 17, 107, 34));
-    const auto addColor = adding ? colors.accent : colors.text;
-    paint.icon(Icon::Plus, area(226, 17, 23, 34), dip(19), addColor);
-    paint.text(small_, L"新建待办", area(253, 17, 75, 34), centeredLine, addColor);
+    button(Action::Add, area(221, 17, 107, 34));
+    paint.icon(Icon::Plus, area(226, 17, 23, 34), dip(19), colors.text);
+    paint.text(small_, L"新建待办", area(253, 17, 75, 34), centeredLine, colors.text);
 
-    const RECT viewport = area(margin - 6, listTop, windowWidth - 2 * margin + 13, listBottom - listTop);
-    const int visible = viewport.bottom - viewport.top;
-    scroll_ = std::clamp(scroll_, 0, std::max(0, contentHeight_ - visible));
-    if (rows_.empty()) {
-        paint.text(body_, L"还没有待办", area(margin, listTop + 3, 304, 38), centeredLine, colors.quiet);
+    int top = dip(listTop);
+    if (visibleRows_.empty()) {
+        paint.text(body_, L"还没有待办", {dip(margin), top, dip(windowWidth - margin), top + rowPitch_},
+                   centeredLine, colors.quiet);
     }
-
-    for (const auto& row : rows_) {
-        const auto& task = state_.tasks[row.index];
+    for (const auto index : visibleRows_) {
+        const auto& task = state_.tasks[index];
         const bool done = task.stage == Stage::Done;
-        const int top = viewport.top + row.top - scroll_;
-        if (top + row.height <= viewport.top) continue;
-        if (top >= viewport.bottom) break;
-        const auto drawAction = [&](Action action, Icon icon, int x, COLORREF normal, COLORREF active) {
-            const RECT rect{dip(x), top + dip(2), dip(x + 34), top + dip(36)};
-            RECT clipped{};
-            if (!IntersectRect(&clipped, &rect, &viewport) || clipped.bottom - clipped.top < dip(30)) return;
-            const bool hovered = button(action, clipped, row.index);
-            paint.icon(icon, clipped, dip(20), hovered ? active : normal);
-        };
-        drawAction(Action::ToggleTask, done ? Icon::Checked : Icon::Square, 18,
-                   done ? colors.accent : colors.quiet, colors.accent);
-        if (done) drawAction(Action::Discard, Icon::Bin, discardLeft, colors.quiet, colors.danger);
-        RECT textArea{dip(taskLeft), top + dip(6), dip(discardLeft - 7), top + row.height - dip(4)};
-        paint.text(done ? completed_ : body_, task.text, textArea, DT_WORDBREAK | DT_EDITCONTROL,
-                   done ? colors.quiet : colors.text, &viewport);
+        const RECT square{dip(22), top, dip(48), top + rowPitch_};
+        button(Action::ToggleTask, square, index);
+        paint.icon(done ? Icon::Checked : Icon::Square, square, std::min(dip(19), rowPitch_), done ? colors.accent : colors.quiet);
+        paint.text(done ? completed_ : body_, task.text,
+                   {dip(taskLeft), top, dip(windowWidth - margin), top + rowPitch_}, centeredLine,
+                   done ? colors.quiet : colors.text);
+        top += rowPitch_;
     }
-    if (contentHeight_ > visible) {
-        const int height = std::max(dip(15), MulDiv(visible, visible, contentHeight_));
-        const int top = viewport.top + MulDiv(scroll_, visible - height, contentHeight_ - visible);
-        paint.fill({dip(341), top, dip(343), top + height}, colors.quiet, 200);
-    }
-
-    if (hot_) {
-        const wchar_t* hint = L"";
-        switch (hot_->action) {
-        case Action::Move: hint = L"拖动标题移动"; break;
-        case Action::ToggleTask:
-            hint = state_.tasks[hot_->index].stage == Stage::Done ? L"取消完成" : L"标为已完成";
-            break;
-        case Action::Discard: hint = L"移到回收站"; break;
-        default: break;
-        }
-        if (*hint) paint.text(small_, hint, area(margin, 345, 304, 26), centeredLine, colors.quiet);
+    if (overflow_) {
+        paint.text(body_, L"…", {dip(taskLeft), top, dip(windowWidth - margin), top + rowPitch_}, centeredLine, colors.quiet);
     }
     paint.present(hwnd_);
 }
 
 void App::refreshPanel() {
-    rowsDirty_ = true;
-    hot_.reset();
-    focus_.reset();
+    collectVisibleRows();
+    const int oldHeight = panelHeight_;
+    sizePanel();
+    if (oldHeight != panelHeight_) {
+        RECT bounds{};
+        GetWindowRect(hwnd_, &bounds);
+        place(bounds.left, bounds.top);
+    }
     render();
 }
 
@@ -439,7 +373,7 @@ void moveTask(State& state, size_t index, Stage stage) {
 }
 
 bool App::updateSetting(Setting setting, size_t index, const std::wstring& family) {
-    State next = state_;
+    PanelSettings next = state_;
     switch (setting) {
     case Setting::Topmost: next.topmost = !next.topmost; break;
     case Setting::Hover: next.hover = !next.hover; break;
@@ -451,25 +385,38 @@ bool App::updateSetting(Setting setting, size_t index, const std::wstring& famil
         if (!savePosition()) return false;
         showBriefly();
         return true;
-    case Setting::Restore:
-        moveTask(next, index, Stage::Done);
-        break;
-    case Setting::Delete:
-        next.tasks.erase(next.tasks.begin() + index);
-        break;
-    case Setting::EmptyTrash:
-        next.tasks.erase(std::remove_if(next.tasks.begin(), next.tasks.end(),
-                                       [](const Task& task) { return task.stage == Stage::Trash; }), next.tasks.end());
-        break;
+    case Setting::ToggleTask:
+    case Setting::Trash:
+    case Setting::Restore: {
+        const auto& task = state_.tasks[index];
+        if (setting == Setting::Trash && task.stage != Stage::Done) return false;
+        const Stage target = setting == Setting::Trash ? Stage::Trash :
+                             setting == Setting::ToggleTask && task.stage == Stage::Done ? Stage::Todo : Stage::Done;
+        if (!storage_.setStage(task.id, target)) return saveError();
+        moveTask(state_, index, target);
+        refreshPanel();
+        return true;
     }
-    if (!commit(std::move(next))) return false;
+    case Setting::Delete:
+        if (!storage_.erase(state_.tasks[index].id)) return saveError();
+        state_.tasks.erase(state_.tasks.begin() + index);
+        refreshPanel();
+        return true;
+    case Setting::EmptyTrash:
+        if (!storage_.emptyTrash()) return saveError();
+        state_.tasks.erase(std::remove_if(state_.tasks.begin(), state_.tasks.end(),
+                                         [](const Task& task) { return task.stage == Stage::Trash; }), state_.tasks.end());
+        refreshPanel();
+        return true;
+    }
+    if (!savePanel(std::move(next))) return false;
     if (setting == Setting::FontFamily) {
         font_.setFamily(state_.fontFamily);
         setDpi(dpi_);
     }
     if (setting == Setting::Hover) revealUntil_ = 0;
     if (setting == Setting::Topmost || setting == Setting::Hover) syncOptions();
-    refreshPanel();
+    else render();
     return true;
 }
 
@@ -479,9 +426,11 @@ void App::invoke(Button button) {
     case Action::Show: showBriefly(); return;
     case Action::Exit: DestroyWindow(hwnd_); return;
     case Action::Move: return;
+    case Action::Details:
     case Action::Settings:
         ++modal_;
         showSettings(instance_, hwnd_, state_, font_,
+                     button.action == Action::Details ? SettingsPage::Details : SettingsPage::Preferences,
                      [this](Setting setting, size_t index, const std::wstring& family) {
                          return updateSetting(setting, index, family);
                      });
@@ -491,42 +440,37 @@ void App::invoke(Button button) {
         break;
     }
 
-    State next = state_;
     switch (button.action) {
-    case Action::Lock:
+    case Action::Lock: {
+        PanelSettings next = state_;
         next.locked = !next.locked;
-        break;
+        if (!savePanel(std::move(next))) return;
+        syncLock();
+        updateTrayTip();
+        render();
+        return;
+    }
     case Action::Add: {
-        Editor editor{{}, &font_};
+        SetForegroundWindow(hwnd_);
         ++modal_;
-        const auto result = DialogBoxParamW(instance_, MAKEINTRESOURCEW(IDD_ADD), hwnd_, addDialog,
-                                            reinterpret_cast<LPARAM>(&editor));
+        auto value = showTaskEditor(instance_, hwnd_, font_);
         --modal_;
-        if (editor.editFont) DeleteObject(editor.editFont);
-        if (result != IDOK) return;
-        next.tasks.push_back({Stage::Todo, std::move(editor.value)});
-        break;
+        if (!value) return;
+        Task task{Stage::Todo, std::move(*value)};
+        if (!storage_.add(task)) {
+            saveError();
+            return;
+        }
+        state_.tasks.push_back(std::move(task));
+        refreshPanel();
+        return;
     }
     case Action::ToggleTask:
-        moveTask(next, button.index, next.tasks[button.index].stage == Stage::Done ? Stage::Todo : Stage::Done);
-        break;
-    case Action::Discard:
-        moveTask(next, button.index, Stage::Trash);
-        break;
+        updateSetting(Setting::ToggleTask, button.index, {});
+        return;
     default:
         return;
     }
-
-    if (!commit(std::move(next))) return;
-    if (button.action == Action::Add) {
-        scroll_ = 0;
-        wheel_ = 0;
-    }
-    if (button.action == Action::Lock) {
-        syncLock();
-        updateTrayTip();
-    }
-    refreshPanel();
 }
 
 void App::trayMenu(POINT at) {
@@ -539,6 +483,7 @@ void App::trayMenu(POINT at) {
     entry(Action::Lock, state_.locked ? L"解锁" : L"锁定");
     entry(Action::Top, L"置顶", state_.topmost ? MF_CHECKED : 0);
     AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
+    entry(Action::Details, L"待办详情…");
     entry(Action::Settings, L"设置…");
     entry(Action::Exit, L"退出");
     ++modal_;
@@ -551,29 +496,9 @@ void App::trayMenu(POINT at) {
     if (choice) invoke({static_cast<Action>(choice), {}});
 }
 
-void App::scrollBy(int delta) {
-    const int before = scroll_;
-    scroll_ = std::max(0, scroll_ + delta);
-    if (before == scroll_) return;
-    hot_.reset();
-    focus_.reset();
-    render();
-}
-
 std::optional<Button> App::buttonAt(POINT at) const {
     for (const auto& button : buttons_) if (PtInRect(&button.area, at)) return button;
     return std::nullopt;
-}
-
-void App::trackMouse(POINT point) {
-    if (!tracking_) {
-        TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd_, 0};
-        tracking_ = TrackMouseEvent(&track);
-    }
-    const auto next = buttonAt(point);
-    if (matches(next, hot_)) return;
-    hot_ = next;
-    render();
 }
 
 LRESULT App::dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
@@ -581,9 +506,13 @@ LRESULT App::dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         addTray();
         return 0;
     }
+    if (message == WM_NCHITTEST) {
+        POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        ScreenToClient(hwnd_, &point);
+        return !state_.locked && buttonAt(point) ? HTCLIENT : HTTRANSPARENT;
+    }
+    if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
     if (state_.locked) {
-        if (message == WM_NCHITTEST) return HTTRANSPARENT;
-        if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
         if ((message >= WM_MOUSEFIRST && message <= WM_MOUSELAST) ||
             (message >= WM_KEYFIRST && message <= WM_KEYLAST) || message == WM_CONTEXTMENU) return 0;
     }
@@ -591,7 +520,7 @@ LRESULT App::dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_DPICHANGED: {
         const auto& rect = *reinterpret_cast<RECT*>(lParam);
         setDpi(HIWORD(wParam));
-        SetWindowPos(hwnd_, nullptr, rect.left, rect.top, dip(windowWidth), dip(windowHeight),
+        SetWindowPos(hwnd_, nullptr, rect.left, rect.top, dip(windowWidth), panelHeight_,
                      SWP_NOZORDER | SWP_NOACTIVATE);
         if (dragging_) {
             POINT cursor{};
@@ -624,25 +553,19 @@ LRESULT App::dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         const POINT at{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         pressed_ = buttonAt(at);
         if (!pressed_) return 0;
-        SetForegroundWindow(hwnd_);
-        SetFocus(hwnd_);
-        focus_.reset();
         SetCapture(hwnd_);
         if (pressed_->action == Action::Move) {
             dragOffset_ = at;
             dragging_ = true;
         }
-        render();
         return 0;
     }
     case WM_MOUSEMOVE: {
-        POINT at{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         if (dragging_) {
+            POINT at{};
             GetCursorPos(&at);
             SetWindowPos(hwnd_, nullptr, at.x - dragOffset_.x, at.y - dragOffset_.y, 0, 0,
                          SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE);
-        } else {
-            trackMouse(at);
         }
         return 0;
     }
@@ -664,51 +587,18 @@ LRESULT App::dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         pressed_.reset();
         return 0;
-    case WM_MOUSELEAVE:
-        tracking_ = false;
-        if (hot_) {
-            hot_.reset();
-            render();
-        }
-        return 0;
-    case WM_MOUSEWHEEL: {
-        wheel_ += GET_WHEEL_DELTA_WPARAM(wParam);
-        const int steps = wheel_ / WHEEL_DELTA;
-        wheel_ %= WHEEL_DELTA;
-        if (steps) scrollBy(-steps * dip(82));
-        return 0;
-    }
-    case WM_KEYDOWN:
-        if (wParam == 'N' && GetKeyState(VK_CONTROL) < 0) {
-            invoke({Action::Add, {}});
-            return 0;
-        }
-        if (wParam == VK_PRIOR || wParam == VK_NEXT) {
-            scrollBy(dip(wParam == VK_PRIOR ? -191 : 191));
-            return 0;
-        }
-        if (wParam == VK_TAB && buttons_.size() > 1) {
-            const auto begin = std::find_if(buttons_.begin(), buttons_.end(),
-                                           [](const Button& button) { return button.action != Action::Move; });
-            const auto current = std::find_if(begin, buttons_.end(),
-                                             [&](const Button& button) { return matches(focus_, button); });
-            const bool backward = GetKeyState(VK_SHIFT) < 0;
-            const auto target = backward
-                ? (current == begin ? buttons_.end() - 1 : current - 1)
-                : (current == buttons_.end() || current + 1 == buttons_.end() ? begin : current + 1);
-            focus_ = *target;
-            render();
-            return 0;
-        }
-        if ((wParam == VK_SPACE || wParam == VK_RETURN) && focus_) {
-            invoke(*focus_);
-            return 0;
+    case WM_SETCURSOR:
+        if (LOWORD(lParam) == HTCLIENT) {
+            POINT point{};
+            GetCursorPos(&point);
+            ScreenToClient(hwnd_, &point);
+            const auto target = buttonAt(point);
+            if (target) {
+                SetCursor(LoadCursorW(nullptr, target->action == Action::Move ? IDC_SIZEALL : IDC_HAND));
+                return TRUE;
+            }
         }
         break;
-    case WM_KILLFOCUS:
-        focus_.reset();
-        render();
-        return 0;
     case WM_CLOSE:
         DestroyWindow(hwnd_);
         return 0;
@@ -718,6 +608,7 @@ LRESULT App::dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         if (trayIcon_) DestroyIcon(trayIcon_);
         for (auto handle : {heading_, body_, completed_, small_}) if (handle) DeleteObject(handle);
         heading_ = body_ = completed_ = small_ = nullptr;
+        surface_.reset();
         PostQuitMessage(0);
         return 0;
     }
