@@ -39,6 +39,11 @@ Storage::~Storage() {
 }
 
 DWORD Storage::lock() {
+    const auto folder = data_.parent_path();
+    if (!CreateDirectoryW(folder.c_str(), nullptr)) {
+        const auto error = GetLastError();
+        if (error != ERROR_ALREADY_EXISTS) return error;
+    }
     lock_ = CreateFileW(lockPath_.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, OPEN_ALWAYS,
                        FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
     return lock_ == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
@@ -55,8 +60,15 @@ bool Storage::load(State& state) const {
     State loaded;
     std::istringstream header(row);
     unsigned flags = 0;
-    if (!(header >> loaded.x >> loaded.y >> flags) || flags > 15 || (header >> std::ws, !header.eof())) {
+    if (!(header >> loaded.x >> loaded.y >> flags) || flags > 15) {
         return false;
+    }
+    std::string family;
+    if (std::getline(header >> std::ws, family)) {
+        loaded.fontFamily = decode(family);
+        if (loaded.fontFamily.empty() || loaded.fontFamily.size() >= LF_FACESIZE ||
+            loaded.fontFamily.find_first_of(L"\t\r\n") != std::wstring::npos ||
+            loaded.fontFamily.find(L'\0') != std::wstring::npos) return false;
     }
     loaded.topmost = (flags & 1) != 0;
     loaded.locked = (flags & 2) != 0;
@@ -81,7 +93,13 @@ bool Storage::save(const State& state) const {
     std::ostringstream output;
     const unsigned flags = (state.topmost ? 1 : 0) | (state.locked ? 2 : 0) |
                            (state.hover ? 4 : 0) | (state.darkText ? 8 : 0);
-    output << signature << '\n' << state.x << '\t' << state.y << '\t' << flags << '\n';
+    output << signature << '\n' << state.x << '\t' << state.y << '\t' << flags;
+    if (!state.fontFamily.empty()) {
+        const auto family = encode(state.fontFamily);
+        if (family.empty()) return false;
+        output << '\t' << family;
+    }
+    output << '\n';
     for (const auto& task : state.tasks) {
         auto encoded = encode(task.text);
         if (encoded.empty()) return false;

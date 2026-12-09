@@ -12,11 +12,9 @@ def main():
     DIST.mkdir(exist_ok=True)
     archive = DIST / "Anshang-Windows-x64.zip"
     pending = archive.with_suffix(".zip.tmp")
-    files = ("Anshang.exe", "fonts/LXGWWenKai-Regular.ttf", "fonts/OFL.txt")
     with ZipFile(pending, "w", compression=ZIP_DEFLATED) as package:
-        for name in files:
-            package.write(BUILD / name, f"Anshang/{name}")
-        package.write(ROOT / "README.md", "Anshang/README.md")
+        package.write(BUILD / "Anshang.exe", "Anshang/Anshang.exe")
+        package.writestr("Anshang/data/", "")
     with ZipFile(pending) as package:
         invalid = package.testzip()
         if invalid:

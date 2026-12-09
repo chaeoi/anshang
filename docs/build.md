@@ -8,12 +8,12 @@ python3 scripts/package.py
 (cd dist && sha256sum --check SHA256SUMS)
 ```
 
-可直接运行的 Windows 目录在 `build/Anshang/`。打包脚本将 EXE、默认字体、字体许可和使用说明写入 `dist/Anshang-Windows-x64.zip`。
+可直接运行的 Windows 目录在 `build/Anshang/`。打包脚本只将 EXE 和空的 `data/` 目录写入 `dist/Anshang-Windows-x64.zip`。
 
 | 路径 | 用途 |
 | --- | --- |
 | `src/` | C++ 源码 |
-| `assets/` | 默认字体和 Windows 资源 |
+| `assets/` | 图标和 Windows 资源 |
 | `scripts/` | 本地构建和打包 |
 | `.github/` | 发布工作流和版本脚本 |
 

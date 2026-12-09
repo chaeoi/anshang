@@ -21,6 +21,7 @@ struct State {
     bool locked = false;
     bool hover = false;
     bool darkText = false;
+    std::wstring fontFamily;
     std::vector<Task> tasks;
 };
 

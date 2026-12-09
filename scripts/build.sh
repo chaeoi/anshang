@@ -35,7 +35,7 @@ fi
 
 sequence_high=$((sequence >> 16))
 sequence_low=$((sequence & 65535))
-mkdir -p "$object_dir" "$portable_dir/fonts"
+mkdir -p "$object_dir" "$portable_dir/data"
 cat > "$object_dir/version.h" <<VERSION
 #define ANSHANG_VERSION "$version"
 #define ANSHANG_FILE_VERSION $year,$month,$sequence_high,$sequence_low
@@ -49,7 +49,6 @@ sed "s/@WINDOWS_VERSION@/$year.$month.$sequence_high.$sequence_low/" \
     -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 \
     -municode -mwindows -static -s \
     src/main.cpp src/storage.cpp src/font.cpp src/painter.cpp "$object_dir/app-res.o" \
-    -o "$portable_dir/Anshang.exe" -lgdiplus -lgdi32 -lshell32
+    -o "$portable_dir/Anshang.exe" -lgdiplus -lgdi32 -lshell32 -lcomctl32
 
-cp -- assets/fonts/LXGWWenKai-Regular.ttf assets/fonts/OFL.txt "$portable_dir/fonts/"
 printf 'Built %s (%s)\n' "$portable_dir/Anshang.exe" "$version"

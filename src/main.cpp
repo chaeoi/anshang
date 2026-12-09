@@ -1,7 +1,9 @@
 #include "font.h"
 #include "painter.h"
 #include "resource.h"
+#include "storage.h"
 
+#include <commctrl.h>
 #include <shellapi.h>
 #include <windowsx.h>
 #include <algorithm>
@@ -14,7 +16,7 @@ namespace {
 constexpr wchar_t title[] = L"案上";
 constexpr wchar_t windowClass[] = L"Anshang.Portable";
 constexpr int windowWidth = 352, windowHeight = 376;
-constexpr int margin = 24, taskLeft = 57, listTop = 118, listBottom = 340;
+constexpr int margin = 24, taskLeft = 57, listTop = 104, listBottom = 340;
 constexpr int restoreLeft = 301;
 constexpr UINT trayMessage = WM_APP + 1;
 constexpr UINT_PTR hoverTimer = 1;
@@ -55,7 +57,7 @@ INT_PTR CALLBACK addDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM lPar
     if (message == WM_INITDIALOG) {
         auto* editor = reinterpret_cast<Editor*>(lParam);
         SetWindowLongPtrW(dialog, DWLP_USER, lParam);
-        editor->editFont = editor->font->create(MulDiv(19, GetDpiForWindow(dialog), 96));
+        editor->editFont = editor->font->create(MulDiv(17, GetDpiForWindow(dialog), 96));
         EnumChildWindows(dialog, setControlFont, reinterpret_cast<LPARAM>(editor->editFont));
         SetFocus(GetDlgItem(dialog, IDC_TASK));
         SendDlgItemMessageW(dialog, IDC_TASK, EM_SETLIMITTEXT, 500, 0);
@@ -88,22 +90,22 @@ INT_PTR CALLBACK addDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM lPar
 
 class App {
 public:
-    App(HINSTANCE instance, fs::path folder, Storage& storage, State state, const Font& font)
-        : instance_(instance), folder_(std::move(folder)), storage_(storage), state_(std::move(state)), font_(font) {}
+    App(HINSTANCE instance, Storage& storage, State state)
+        : instance_(instance), storage_(storage), state_(std::move(state)), font_(state_.fontFamily) {}
 
     bool open();
     static LRESULT CALLBACK bridge(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
 
 private:
     HINSTANCE instance_;
-    fs::path folder_;
     Storage& storage_;
     State state_;
-    const Font& font_;
+    Font font_;
     HWND hwnd_ = nullptr;
     UINT dpi_ = 96;
     UINT trayRestart_ = 0;
     NOTIFYICONDATAW tray_{};
+    HICON trayIcon_ = nullptr;
     HFONT heading_ = nullptr, body_ = nullptr, small_ = nullptr;
     Stage view_ = Stage::Todo;
     std::vector<Row> rows_;
@@ -131,6 +133,7 @@ private:
     void menu(POINT at, bool tray);
     void addTray();
     void updateTrayTip();
+    void syncLock();
     void showBriefly();
     void syncOptions();
     void pollHover();
@@ -175,15 +178,9 @@ bool App::open() {
     state_.x = bounds.left;
     state_.y = bounds.top;
     addTray();
+    syncLock();
     render();
     syncOptions();
-    if (font_.customFailed()) {
-        showBriefly();
-        ++modal_;
-        MessageBoxW(hwnd_, L"自定义字体无法加载，已使用默认字体。请检查 fonts 目录里的字体文件。",
-                    title, MB_OK | MB_ICONINFORMATION);
-        --modal_;
-    }
     return true;
 }
 
@@ -201,8 +198,8 @@ LRESULT CALLBACK App::bridge(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
 void App::setDpi(UINT dpi) {
     dpi_ = dpi ? dpi : 96;
     for (auto handle : {heading_, body_, small_}) if (handle) DeleteObject(handle);
-    heading_ = font_.create(dip(34));
-    body_ = font_.create(dip(21));
+    heading_ = font_.create(dip(25), FW_SEMIBOLD);
+    body_ = font_.create(dip(18));
     small_ = font_.create(dip(16));
     rowsDirty_ = true;
     scroll_ = 0;
@@ -248,7 +245,7 @@ bool App::commit(State next) {
         return true;
     }
     ++modal_;
-    MessageBoxW(hwnd_, L"无法保存 todo.tsv。请检查软件目录的写入权限和磁盘空间后再试。",
+    MessageBoxW(hwnd_, L"无法保存 data\\todo.tsv。请检查软件目录的写入权限和磁盘空间后再试。",
                 title, MB_ICONERROR | MB_OK);
     --modal_;
     return false;
@@ -267,14 +264,35 @@ void App::addTray() {
     tray_.uID = 1;
     tray_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     tray_.uCallbackMessage = trayMessage;
-    tray_.hIcon = LoadIconW(instance_, MAKEINTRESOURCEW(IDI_TODO));
-    wcscpy_s(tray_.szTip, state_.locked ? L"案上 · 位置已锁定" : L"案上 · 桌面待办");
+    if (!trayIcon_) LoadIconMetric(instance_, MAKEINTRESOURCEW(IDI_TODO), LIM_SMALL, &trayIcon_);
+    tray_.hIcon = trayIcon_ ? trayIcon_ : LoadIconW(instance_, MAKEINTRESOURCEW(IDI_TODO));
+    wcscpy_s(tray_.szTip, state_.locked ? L"案上 · 已锁定" : L"案上 · 桌面待办");
     Shell_NotifyIconW(NIM_ADD, &tray_);
 }
 
 void App::updateTrayTip() {
-    wcscpy_s(tray_.szTip, state_.locked ? L"案上 · 位置已锁定" : L"案上 · 桌面待办");
-    Shell_NotifyIconW(NIM_MODIFY, &tray_);
+    wcscpy_s(tray_.szTip, state_.locked ? L"案上 · 已锁定" : L"案上 · 桌面待办");
+    auto tip = tray_;
+    tip.uFlags = NIF_TIP;
+    Shell_NotifyIconW(NIM_MODIFY, &tip);
+}
+
+void App::syncLock() {
+    constexpr LONG_PTR lockedStyles = WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+    const auto style = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+    const auto updated = state_.locked ? (style | lockedStyles) : (style & ~lockedStyles);
+    if (style != updated) {
+        SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, updated);
+        SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+    if (state_.locked) {
+        dragging_ = false;
+        pressed_.reset();
+        wheel_ = 0;
+        if (GetCapture() == hwnd_) ReleaseCapture();
+        if (GetFocus() == hwnd_) SetFocus(nullptr);
+    }
 }
 
 void App::showBriefly() {
@@ -345,6 +363,7 @@ void App::render() {
 
     // A 1/255 alpha hit area keeps the controls clickable within the layered window.
     auto button = [&](Action action, RECT rect, size_t index = 0) {
+        if (state_.locked) return false;
         buttons_.push_back({action, rect, index});
         paint.fill(rect, 0, 1);
         if (matches(focus_, buttons_.back())) {
@@ -354,30 +373,30 @@ void App::render() {
     };
 
     constexpr UINT centeredLine = DT_SINGLELINE | DT_VCENTER;
-    const RECT heading = area(margin, 13, 122, 50);
-    if (!state_.locked) button(Action::Move, heading);
+    const RECT heading = area(margin, 11, 122, 46);
+    button(Action::Move, heading);
     paint.text(heading_, title, heading, centeredLine, colors.text);
 
     if (view_ != Stage::Trash || !rows_.empty()) {
         const bool adding = view_ != Stage::Trash;
-        const bool hovered = button(adding ? Action::Add : Action::Clear, area(221, 22, 107, 35));
+        const bool hovered = button(adding ? Action::Add : Action::Clear, area(221, 17, 107, 34));
         const auto color = hovered ? (adding ? colors.accent : colors.danger) : colors.text;
-        paint.icon(adding ? Icon::Plus : Icon::Bin, area(226, 22, 23, 35), dip(20), color);
-        paint.text(small_, adding ? L"新建待办" : L"全部清除", area(253, 22, 75, 35), centeredLine, color);
+        paint.icon(adding ? Icon::Plus : Icon::Bin, area(226, 17, 23, 34), dip(19), color);
+        paint.text(small_, adding ? L"新建待办" : L"全部清除", area(253, 17, 75, 34), centeredLine, color);
     }
 
     const std::array<const wchar_t*, 3> labels{L"待办", L"已完成", L"回收站"};
     const std::array<int, 3> tabLeft{margin, 101, 188};
     for (size_t i = 0; i < labels.size(); ++i) {
-        const RECT rect = area(tabLeft[i], 72, 64, 31);
+        const RECT rect = area(tabLeft[i], 59, 64, 29);
         const bool active = i == static_cast<size_t>(view_);
         const bool hovered = button(static_cast<Action>(static_cast<UINT>(Action::Todo) + i), rect);
         paint.text(small_, labels[i], rect, centeredLine, active || hovered ? colors.text : colors.quiet);
-        if (active) paint.fill(area(tabLeft[i] + 1, 103, 12, 2), colors.accent, 255);
+        if (active) paint.fill(area(tabLeft[i] + 1, 88, 12, 2), colors.accent, 255);
     }
 
     const auto count = std::to_wstring(counts_[static_cast<size_t>(view_)]) + L" 项";
-    paint.text(small_, count, area(263, 72, 65, 31), centeredLine | DT_RIGHT, colors.quiet);
+    paint.text(small_, count, area(263, 59, 65, 29), centeredLine | DT_RIGHT, colors.quiet);
 
     const RECT viewport = area(margin - 6, listTop, windowWidth - 2 * margin + 13, listBottom - listTop);
     const int visible = viewport.bottom - viewport.top;
@@ -398,7 +417,7 @@ void App::render() {
             RECT clipped{};
             if (!IntersectRect(&clipped, &rect, &viewport) || clipped.bottom - clipped.top < dip(30)) return;
             const bool hovered = button(action, clipped, row.index);
-            paint.icon(icon, clipped, dip(22), hovered ? active : normal);
+            paint.icon(icon, clipped, dip(20), hovered ? active : normal);
         };
         if (view_ == Stage::Todo) {
             drawAction(Action::Complete, Icon::Square, 18, colors.quiet, colors.accent);
@@ -486,9 +505,14 @@ void App::invoke(Button button) {
         next.tasks.erase(std::remove_if(next.tasks.begin(), next.tasks.end(),
                                        [](const Task& item) { return item.stage == Stage::Trash; }), next.tasks.end());
         break;
-    case Action::Fonts:
-        ShellExecuteW(hwnd_, L"open", (folder_ / L"fonts").c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        return;
+    case Action::Fonts: {
+        ++modal_;
+        const auto selected = font_.choose(instance_, hwnd_);
+        --modal_;
+        if (!selected || *selected == state_.fontFamily) return;
+        next.fontFamily = *selected;
+        break;
+    }
     case Action::Reset:
         place(CW_USEDEFAULT, CW_USEDEFAULT);
         savePosition();
@@ -503,8 +527,15 @@ void App::invoke(Button button) {
     rowsDirty_ = true;
     hot_.reset();
     focus_.reset();
+    if (button.action == Action::Lock) {
+        syncLock();
+        updateTrayTip();
+    }
+    if (button.action == Action::Fonts) {
+        font_.setFamily(state_.fontFamily);
+        setDpi(dpi_);
+    }
     render();
-    if (button.action == Action::Lock) updateTrayTip();
     if (button.action == Action::Top || button.action == Action::Hover) syncOptions();
 }
 
@@ -516,14 +547,14 @@ void App::menu(POINT at, bool tray) {
     };
     if (tray) {
         entry(Action::Show, L"显示案上");
-        entry(Action::Lock, state_.locked ? L"解锁位置" : L"锁定位置");
+        entry(Action::Lock, state_.locked ? L"解锁" : L"锁定");
         AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
     }
     entry(Action::Top, L"置顶", state_.topmost ? MF_CHECKED : 0);
     entry(Action::Hover, L"鼠标悬停时显示", state_.hover ? MF_CHECKED : 0);
     entry(Action::Dark, L"深色文字", state_.darkText ? MF_CHECKED : 0);
     AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
-    entry(Action::Fonts, L"打开字体文件夹");
+    entry(Action::Fonts, L"选择系统字体…");
     if (tray) entry(Action::Reset, L"重置窗口位置", state_.locked ? MF_GRAYED : 0);
     entry(Action::Exit, L"退出");
     ++modal_;
@@ -565,6 +596,12 @@ LRESULT App::dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     if (trayRestart_ && message == trayRestart_) {
         addTray();
         return 0;
+    }
+    if (state_.locked) {
+        if (message == WM_NCHITTEST) return HTTRANSPARENT;
+        if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+        if ((message >= WM_MOUSEFIRST && message <= WM_MOUSELAST) ||
+            (message >= WM_KEYFIRST && message <= WM_KEYLAST) || message == WM_CONTEXTMENU) return 0;
     }
     switch (message) {
     case WM_DPICHANGED: {
@@ -616,7 +653,7 @@ LRESULT App::dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         SetFocus(hwnd_);
         focus_.reset();
         SetCapture(hwnd_);
-        if (pressed_->action == Action::Move && !state_.locked) {
+        if (pressed_->action == Action::Move) {
             dragOffset_ = at;
             dragging_ = true;
         }
@@ -703,6 +740,7 @@ LRESULT App::dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_DESTROY:
         KillTimer(hwnd_, hoverTimer);
         if (tray_.cbSize) Shell_NotifyIconW(NIM_DELETE, &tray_);
+        if (trayIcon_) DestroyIcon(trayIcon_);
         for (auto handle : {heading_, body_, small_}) if (handle) DeleteObject(handle);
         heading_ = body_ = small_ = nullptr;
         PostQuitMessage(0);
@@ -718,7 +756,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     if (!length || length >= exe.size()) return 1;
     exe.resize(length);
     const auto folder = fs::path(exe).parent_path();
-    Storage storage(folder);
+    Storage storage(folder / L"data");
     const DWORD locked = storage.lock();
     if (locked != ERROR_SUCCESS) {
         const auto* message = locked == ERROR_SHARING_VIOLATION || locked == ERROR_DELETE_PENDING
@@ -729,16 +767,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
     State state;
     if (!storage.load(state)) {
-        MessageBoxW(nullptr, L"无法读取软件目录中的 todo.tsv。请保留原文件并检查文件格式和读取权限。",
+        MessageBoxW(nullptr, L"无法读取 data\\todo.tsv。请检查文件格式和读取权限。",
                     title, MB_ICONERROR | MB_OK);
         return 1;
     }
-    Font font(folder / L"fonts");
     Gdiplus::GdiplusStartupInput startup;
     ULONG_PTR graphics = 0;
     if (Gdiplus::GdiplusStartup(&graphics, &startup, nullptr) != Gdiplus::Ok) return 1;
 
-    App app(instance, folder, storage, std::move(state), font);
+    App app(instance, storage, std::move(state));
     if (!app.open()) {
         Gdiplus::GdiplusShutdown(graphics);
         MessageBoxW(nullptr, L"无法打开案上窗口。", title, MB_ICONERROR | MB_OK);

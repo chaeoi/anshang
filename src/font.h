@@ -1,20 +1,16 @@
 #pragma once
 
-#include "storage.h"
+#include <windows.h>
+#include <optional>
+#include <string>
 
 class Font {
 public:
-    explicit Font(const fs::path& folder);
-    ~Font();
-    Font(const Font&) = delete;
-    Font& operator=(const Font&) = delete;
-
-    HFONT create(int pixels) const;
-    bool customFailed() const { return customFailed_; }
+    explicit Font(const std::wstring& family);
+    HFONT create(int pixels, int weight = FW_NORMAL) const;
+    std::optional<std::wstring> choose(HINSTANCE instance, HWND owner) const;
+    void setFamily(const std::wstring& family);
 
 private:
-    bool load(const fs::path& path);
-    fs::path loaded_;
-    std::wstring family_ = L"Microsoft YaHei UI";
-    bool customFailed_ = false;
+    std::wstring family_;
 };
