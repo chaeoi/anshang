@@ -16,6 +16,8 @@ struct Task {
     Stage stage;
     std::wstring text;
     std::int64_t id = 0;
+    Stage restoreTo = Stage::Done;
+    int dueDate = 0;
 };
 
 struct PanelSettings {
@@ -26,6 +28,11 @@ struct PanelSettings {
     bool hover = false;
     bool darkText = false;
     std::wstring fontFamily;
+    bool showDue = true;
+    int width = 352;
+    int height = 0;
+    int rows = 15;
+    int fontSize = 18;
 };
 
 struct State : PanelSettings {

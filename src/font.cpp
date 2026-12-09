@@ -33,7 +33,8 @@ void Font::setFamily(const std::wstring& family) {
         family_ = family;
         return;
     }
-    for (const auto* preferred : {L"Microsoft YaHei UI", L"Microsoft YaHei", L"Noto Sans CJK SC", L"Segoe UI"}) {
+    for (const auto* preferred : {L"LXGW WenKai", L"霞鹜文楷", L"Microsoft YaHei UI", L"Microsoft YaHei",
+                                  L"Noto Sans CJK SC", L"Segoe UI"}) {
         if (installed.count(preferred)) {
             family_ = preferred;
             return;

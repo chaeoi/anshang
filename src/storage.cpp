@@ -62,9 +62,9 @@ bool loadLegacy(const fs::path& path, State& state) {
 }
 
 constexpr int applicationId = 0x414E5348;
-constexpr int schemaVersion = 1;
+constexpr int schemaVersion = 3;
 
-constexpr auto schema = R"sql(
+constexpr auto panelSchema = R"sql(
     PRAGMA application_id = 0x414E5348;
     CREATE TABLE panel_settings (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -77,6 +77,9 @@ constexpr auto schema = R"sql(
         font_family TEXT NOT NULL CHECK (length(font_family) <= 31)
     ) STRICT;
     INSERT INTO panel_settings VALUES (1, -2147483648, -2147483648, 0, 0, 0, 0, '');
+)sql";
+
+constexpr auto taskSchema = R"sql(
     CREATE TABLE tasks (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         title TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 500),
@@ -86,11 +89,24 @@ constexpr auto schema = R"sql(
         updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
         completed_at INTEGER,
         trashed_at INTEGER,
-        CHECK ((status = 0) = (completed_at IS NULL)),
+        prior_status INTEGER CHECK (prior_status IN (0, 1)),
+        CHECK ((status = 2) = (prior_status IS NOT NULL)),
+        CHECK ((completed_at IS NOT NULL) = (status = 1 OR coalesce(prior_status = 1, 0))),
         CHECK ((status = 2) = (trashed_at IS NOT NULL))
     ) STRICT;
     CREATE INDEX tasks_by_status ON tasks (status, sort_order);
-    PRAGMA user_version = 1;
+    PRAGMA user_version = 2;
+)sql";
+
+constexpr auto displaySchema = R"sql(
+    ALTER TABLE panel_settings ADD COLUMN show_due INTEGER NOT NULL DEFAULT 1 CHECK (show_due IN (0, 1));
+    ALTER TABLE panel_settings ADD COLUMN panel_width INTEGER NOT NULL DEFAULT 352 CHECK (panel_width BETWEEN 240 AND 840);
+    ALTER TABLE panel_settings ADD COLUMN panel_height INTEGER NOT NULL DEFAULT 0
+        CHECK (panel_height = 0 OR panel_height BETWEEN 160 AND 1120);
+    ALTER TABLE panel_settings ADD COLUMN visible_rows INTEGER NOT NULL DEFAULT 15 CHECK (visible_rows BETWEEN 1 AND 40);
+    ALTER TABLE panel_settings ADD COLUMN font_size INTEGER NOT NULL DEFAULT 18 CHECK (font_size BETWEEN 12 AND 32);
+    ALTER TABLE tasks ADD COLUMN due_date INTEGER CHECK (due_date BETWEEN 16010101 AND 99991231);
+    PRAGMA user_version = 3;
 )sql";
 
 bool execute(sqlite3* db, const char* sql) {
@@ -145,6 +161,22 @@ int databaseNumber(sqlite3* db, const char* sql) {
     return query.ready() && query.step() == SQLITE_ROW ? static_cast<int>(query.number(0)) : -1;
 }
 
+bool upgradeTasks(sqlite3* db) {
+    return execute(db, "ALTER TABLE tasks RENAME TO old_tasks; DROP INDEX tasks_by_status;") &&
+        execute(db, taskSchema) &&
+        execute(db, R"sql(
+            INSERT INTO tasks
+            SELECT *, CASE WHEN status = 2 THEN 1 END FROM old_tasks;
+            UPDATE sqlite_sequence SET seq = max(seq, coalesce(
+                (SELECT seq FROM sqlite_sequence WHERE name = 'old_tasks'), 0))
+                WHERE name = 'tasks';
+            INSERT INTO sqlite_sequence (name, seq)
+                SELECT 'tasks', seq FROM sqlite_sequence WHERE name = 'old_tasks'
+                AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'tasks');
+            DROP TABLE old_tasks;
+        )sql");
+}
+
 }
 
 Storage::Storage(const fs::path& folder)
@@ -177,16 +209,26 @@ bool Storage::load(State& state) {
         State imported;
         if (!loadLegacy(legacy_, imported)) return false;
         Transaction create(db_);
-        if (!create.ready() || !execute(db_, "PRAGMA encoding = 'UTF-8'") || !execute(db_, schema) ||
+        if (!create.ready() || !execute(db_, "PRAGMA encoding = 'UTF-8'") ||
+            !execute(db_, panelSchema) || !execute(db_, taskSchema) || !execute(db_, displaySchema) ||
             !savePanel(imported)) return false;
         for (auto& task : imported.tasks) if (!add(task)) return false;
         if (!create.commit()) return false;
-    } else if (owner != applicationId || version != schemaVersion) {
-        return false;
+    } else {
+        if (owner != applicationId || version < 1 || version > schemaVersion) return false;
+        if (version < schemaVersion) {
+            Transaction migration(db_);
+            if (!migration.ready() || (version == 1 && !upgradeTasks(db_)) ||
+                !execute(db_, displaySchema) || !migration.commit()) return false;
+        }
     }
 
     State loaded;
-    Statement panel(db_, "SELECT x, y, topmost, locked, hover_reveal, dark_text, font_family FROM panel_settings WHERE id = 1");
+    Statement panel(db_, R"sql(
+        SELECT x, y, topmost, locked, hover_reveal, dark_text, font_family,
+               show_due, panel_width, panel_height, visible_rows, font_size
+        FROM panel_settings WHERE id = 1
+    )sql");
     if (!panel.ready() || panel.step() != SQLITE_ROW) return false;
     loaded.x = static_cast<int>(panel.number(0));
     loaded.y = static_cast<int>(panel.number(1));
@@ -195,14 +237,20 @@ bool Storage::load(State& state) {
     loaded.hover = panel.number(4) != 0;
     loaded.darkText = panel.number(5) != 0;
     loaded.fontFamily = panel.text(6);
+    loaded.showDue = panel.number(7) != 0;
+    loaded.width = static_cast<int>(panel.number(8));
+    loaded.height = static_cast<int>(panel.number(9));
+    loaded.rows = static_cast<int>(panel.number(10));
+    loaded.fontSize = static_cast<int>(panel.number(11));
 
-    Statement tasks(db_, "SELECT id, title, status FROM tasks ORDER BY sort_order");
+    Statement tasks(db_, "SELECT id, title, status, coalesce(prior_status, 1), due_date FROM tasks ORDER BY sort_order");
     if (!tasks.ready()) return false;
     int result = tasks.step();
     for (; result == SQLITE_ROW; result = tasks.step()) {
         auto title = tasks.text(1);
         if (title.empty() || title.size() > 500) return false;
-        loaded.tasks.push_back({static_cast<Stage>(tasks.number(2)), std::move(title), tasks.number(0)});
+        loaded.tasks.push_back({static_cast<Stage>(tasks.number(2)), std::move(title), tasks.number(0),
+                                static_cast<Stage>(tasks.number(3)), static_cast<int>(tasks.number(4))});
     }
     if (result != SQLITE_DONE) return false;
     state = std::move(loaded);
@@ -212,23 +260,27 @@ bool Storage::load(State& state) {
 bool Storage::savePanel(const PanelSettings& next) const {
     Statement panel(db_, R"sql(
         UPDATE panel_settings SET x = ?1, y = ?2, topmost = ?3, locked = ?4,
-            hover_reveal = ?5, dark_text = ?6, font_family = ?7
-        WHERE id = 1 AND (x, y, topmost, locked, hover_reveal, dark_text, font_family)
-            IS NOT (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            hover_reveal = ?5, dark_text = ?6, font_family = ?7, show_due = ?8, panel_width = ?9,
+            panel_height = ?10, visible_rows = ?11, font_size = ?12
+        WHERE id = 1
     )sql");
     return panel.ready() && panel.bind(1, next.x) && panel.bind(2, next.y) &&
            panel.bind(3, next.topmost) && panel.bind(4, next.locked) && panel.bind(5, next.hover) &&
-           panel.bind(6, next.darkText) && panel.bind(7, next.fontFamily) && panel.done();
+           panel.bind(6, next.darkText) && panel.bind(7, next.fontFamily) && panel.bind(8, next.showDue) &&
+           panel.bind(9, next.width) && panel.bind(10, next.height) && panel.bind(11, next.rows) &&
+           panel.bind(12, next.fontSize) && panel.done();
 }
 
 bool Storage::add(Task& task) const {
     Statement insert(db_, R"sql(
-        INSERT INTO tasks (title, status, sort_order, completed_at, trashed_at)
+        INSERT INTO tasks (title, status, sort_order, completed_at, trashed_at, prior_status, due_date)
         VALUES (?1, ?2, (SELECT coalesce(max(sort_order), 0) + 1 FROM tasks),
-                CASE WHEN ?2 <> 0 THEN unixepoch() END, CASE WHEN ?2 = 2 THEN unixepoch() END)
+                CASE WHEN ?2 = 1 OR (?2 = 2 AND ?3 = 1) THEN unixepoch() END,
+                CASE WHEN ?2 = 2 THEN unixepoch() END, CASE WHEN ?2 = 2 THEN ?3 END, nullif(?4, 0))
     )sql");
     if (!insert.ready() || !insert.bind(1, task.text) ||
-        !insert.bind(2, static_cast<int>(task.stage)) || !insert.done()) return false;
+        !insert.bind(2, static_cast<int>(task.stage)) ||
+        !insert.bind(3, static_cast<int>(task.restoreTo)) || !insert.bind(4, task.dueDate) || !insert.done()) return false;
     task.id = sqlite3_last_insert_rowid(db_);
     return true;
 }
@@ -237,8 +289,10 @@ bool Storage::setStage(std::int64_t id, Stage stage) const {
     Statement change(db_, R"sql(
         UPDATE tasks SET status = ?2, updated_at = unixepoch(),
             sort_order = (SELECT coalesce(max(sort_order), 0) + 1 FROM tasks),
-            completed_at = CASE WHEN ?2 <> 0 THEN coalesce(completed_at, unixepoch()) END,
-            trashed_at = CASE WHEN ?2 = 2 THEN unixepoch() END
+            completed_at = CASE WHEN ?2 = 1 THEN coalesce(completed_at, unixepoch())
+                                WHEN ?2 = 2 THEN completed_at END,
+            trashed_at = CASE WHEN ?2 = 2 THEN unixepoch() END,
+            prior_status = CASE WHEN ?2 = 2 THEN status END
         WHERE id = ?1 AND status <> ?2
     )sql");
     return change.ready() && change.bind(1, id) && change.bind(2, static_cast<int>(stage)) &&

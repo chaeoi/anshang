@@ -6,11 +6,11 @@
 #include <functional>
 #include <optional>
 
-enum class SettingsPage { Details, Preferences, Trash };
-enum class Setting { Topmost, Hover, DarkText, FontFamily, ResetPosition, ToggleTask, Trash, Restore, Delete, EmptyTrash };
+enum class Setting { Topmost, Hover, DarkText, FontFamily, ResetPosition, ToggleTask, Trash, Restore, Delete, EmptyTrash,
+                     ShowDue, Width, Height, Rows, FontSize };
 
 using UpdateSetting = std::function<bool(Setting, size_t, const std::wstring&)>;
 
-void showSettings(HINSTANCE instance, HWND owner, const State& state, const Font& font,
-                  SettingsPage page, UpdateSetting update);
-std::optional<std::wstring> showTaskEditor(HINSTANCE instance, HWND owner, const Font& font);
+void showSettings(HINSTANCE instance, HWND owner, const State& state, const Font& font, UpdateSetting update);
+std::optional<Task> showTaskEditor(HINSTANCE instance, HWND owner, const Font& font);
+std::wstring formatDueDate(int date);
