@@ -1,0 +1,53 @@
+name: 自动发布案上
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: anshang-release
+  queue: max
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PRODUCT_NAME: 案上
+      RELEASE_ASSETS: Anshang-Windows-x64.zip SHA256SUMS
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: 计算版本并创建标签
+        id: version
+        run: python3 .github/scripts/version.py
+
+      - name: 安装 MinGW-w64
+        if: steps.version.outputs.skip != 'true' && steps.version.outputs.released != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64-posix
+
+      - name: 编译并打包 Windows 便携版
+        if: steps.version.outputs.skip != 'true' && steps.version.outputs.released != 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          bash scripts/build.sh "$VERSION"
+          python3 scripts/package.py
+          cd dist
+          sha256sum --check SHA256SUMS
+
+      - name: 发布或恢复 GitHub Release
+        if: steps.version.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: python3 .github/scripts/publish.py

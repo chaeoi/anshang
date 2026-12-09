@@ -1,0 +1,44 @@
+#include <windows.h>
+#include "resource.h"
+#include "version.h"
+
+#pragma code_page(65001)
+
+IDI_TODO ICON "todo.ico"
+1 RT_MANIFEST "app.manifest"
+
+1 VERSIONINFO
+FILEVERSION ANSHANG_FILE_VERSION
+PRODUCTVERSION ANSHANG_FILE_VERSION
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Anshang Desktop To-Do"
+            VALUE "FileVersion", ANSHANG_VERSION
+            VALUE "InternalName", "Anshang"
+            VALUE "OriginalFilename", "Anshang.exe"
+            VALUE "ProductName", "Anshang"
+            VALUE "ProductVersion", ANSHANG_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+
+IDD_ADD DIALOGEX 0, 0, 258, 103
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "新建待办"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT           "待办内容", -1, 14, 12, 230, 12
+    EDITTEXT        IDC_TASK, 14, 29, 230, 24, ES_AUTOHSCROLL | WS_TABSTOP
+    DEFPUSHBUTTON   "添加", IDOK, 126, 71, 55, 19
+    PUSHBUTTON      "取消", IDCANCEL, 189, 71, 55, 19
+END

@@ -1,0 +1,15 @@
+/build/
+/dist/
+__pycache__/
+/.vscode/
+/.idea/
+.env
+.env.*
+*.log
+*.tmp
+todo.tsv
+todo.lock
+custom.ttf
+custom.otf
+.DS_Store
+Thumbs.db
