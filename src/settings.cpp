@@ -7,6 +7,7 @@
 #include <gdiplus.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cwctype>
 #include <string_view>
 #include <unordered_map>
@@ -173,10 +174,10 @@ void Dialog::move(int id, int x, int y, int w, int h) {
 void Dialog::setFonts() {
     const auto previous = body_;
     for (auto handle : {heading_, label_, caption_}) if (handle) DeleteObject(handle);
-    heading_ = font_.create(px(24), FW_SEMIBOLD);
-    label_ = font_.create(px(14), FW_SEMIBOLD);
-    body_ = font_.create(px(14));
-    caption_ = font_.create(px(12));
+    heading_ = font_.create(px(24), FW_MEDIUM, false, CLEARTYPE_QUALITY);
+    label_ = font_.create(px(13), FW_MEDIUM, false, CLEARTYPE_QUALITY);
+    body_ = font_.create(px(14), FW_NORMAL, false, CLEARTYPE_QUALITY);
+    caption_ = font_.create(px(12), FW_NORMAL, false, CLEARTYPE_QUALITY);
     EnumChildWindows(hwnd_, [](HWND child, LPARAM handle) -> BOOL {
         SendMessageW(child, WM_SETFONT, static_cast<WPARAM>(handle), FALSE);
         return TRUE;
@@ -212,7 +213,7 @@ void Dialog::button(const DRAWITEMSTRUCT& item, COLORREF color, bool primary, CO
     round(item.hDC, item.rcItem, px(7), fill, primary && !disabled ? fill : border);
     wchar_t label[64]{};
     GetWindowTextW(item.hwndItem, label, static_cast<int>(std::size(label)));
-    text(item.hDC, label_, label, item.rcItem, disabled ? muted : primary ? paper : color,
+    text(item.hDC, body_, label, item.rcItem, disabled ? muted : primary ? paper : color,
          DT_SINGLELINE | DT_VCENTER | DT_CENTER);
     if ((item.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT)) == ODS_FOCUS) {
         auto focus = item.rcItem;
@@ -290,13 +291,13 @@ INT_PTR CALLBACK Dialog::procedure(HWND dialog, UINT message, WPARAM wParam, LPA
 struct NumberOption {
     int control;
     Setting setting;
-    int minimum, maximum, step;
+    int minimum, maximum;
     bool percent;
 };
 constexpr std::array numbers{
-    NumberOption{Width, Setting::Width, 50, 240, 10, true},
-    NumberOption{Rows, Setting::Rows, 1, 40, 1, false},
-    NumberOption{FontSize, Setting::FontSize, 50, 200, 10, true}
+    NumberOption{Width, Setting::Width, 50, 240, true},
+    NumberOption{Rows, Setting::Rows, 1, 40, false},
+    NumberOption{FontSize, Setting::FontSize, 50, 200, true}
 };
 
 std::wstring numberLabel(const NumberOption& option, int value) {
@@ -393,8 +394,13 @@ private:
     std::optional<Hit> hitAt(POINT at) const;
     void changeHover(std::optional<Hit> hit);
     int numberValue(Setting setting) const;
+    const NumberOption* numberFor(int control) const;
+    void drawSlider(const DRAWITEMSTRUCT& item);
+    void slideTo(HWND window, int x);
+    void stepSlider(HWND window, int direction);
     static LRESULT CALLBACK listProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR data);
     static LRESULT CALLBACK comboProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR data);
+    static LRESULT CALLBACK sliderProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR data);
 };
 
 void Settings::initialize() {
@@ -412,21 +418,9 @@ void Settings::initialize() {
     SetWindowSubclass(control(FontFamily), comboProc, 1, reinterpret_cast<DWORD_PTR>(this));
     for (const auto& family : Font::installedFamilies())
         SendDlgItemMessageW(hwnd_, FontFamily, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(family.c_str()));
-    for (const auto& number : numbers)
-        addControl(number.control, L"COMBOBOX", L"", CBS_DROPDOWNLIST | CBS_HASSTRINGS | CBS_OWNERDRAWFIXED | WS_VSCROLL);
-
     for (const auto& number : numbers) {
-        SetWindowSubclass(control(number.control), comboProc, 1, reinterpret_cast<DWORD_PTR>(this));
-        const int current = numberValue(number.setting);
-        const auto add = [&](int value) {
-            const auto label = numberLabel(number, value);
-            const auto idx = SendDlgItemMessageW(hwnd_, number.control, CB_ADDSTRING, 0,
-                                                 reinterpret_cast<LPARAM>(label.c_str()));
-            if (idx >= 0) SendDlgItemMessageW(hwnd_, number.control, CB_SETITEMDATA, idx, value);
-        };
-        for (int value = number.minimum; value <= number.maximum; value += number.step) add(value);
-        if (current < number.minimum || current > number.maximum ||
-            (current - number.minimum) % number.step != 0) add(current);
+        addControl(number.control, L"BUTTON", L"", BS_OWNERDRAW);
+        SetWindowSubclass(control(number.control), sliderProc, 1, reinterpret_cast<DWORD_PTR>(this));
     }
 
     const HWND list = control(TaskList);
@@ -450,6 +444,71 @@ int Settings::numberValue(Setting setting) const {
     }
 }
 
+const NumberOption* Settings::numberFor(int control) const {
+    const auto found = std::find_if(numbers.begin(), numbers.end(), [control](const NumberOption& entry) {
+        return entry.control == control;
+    });
+    return found == numbers.end() ? nullptr : &*found;
+}
+
+void Settings::drawSlider(const DRAWITEMSTRUCT& item) {
+    const auto* number = numberFor(item.CtlID);
+    if (!number) return;
+    auto box = item.rcItem;
+    solid(item.hDC, box, paper);
+    const int value = numberValue(number->setting);
+    const int knob = px(9), trackHeight = px(6);
+    const int valueWidth = px(56);
+    const int left = box.left + knob, right = box.right - valueWidth - knob;
+    if (right <= left) return;
+    const int middle = (box.top + box.bottom) / 2;
+    const int half = trackHeight / 2;
+    const auto carried = static_cast<float>(value - number->minimum) /
+                        static_cast<float>(number->maximum - number->minimum);
+    const int reached = left + static_cast<int>(std::lround(carried * (right - left)));
+    const RECT rail{left, middle - half, right, middle + (trackHeight - half)};
+    round(item.hDC, rail, half, RGB(231, 235, 238), RGB(231, 235, 238));
+    if (reached > left) {
+        RECT fill{left, rail.top, reached, rail.bottom};
+        round(item.hDC, fill, half, accent, accent);
+    }
+    RECT dot{reached - knob, middle - knob, reached + knob, middle + knob};
+    round(item.hDC, dot, knob, paper, RGB(196, 206, 213));
+    if (GetFocus() == item.hwndItem) {
+        auto ring = dot;
+        InflateRect(&ring, px(2), px(2));
+        outline(item.hDC, ring, knob + px(2), accent);
+    }
+    text(item.hDC, body_, numberLabel(*number, value),
+         {box.right - valueWidth, box.top, box.right, box.bottom}, ink,
+         DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+}
+
+void Settings::slideTo(HWND window, int x) {
+    const auto* number = numberFor(GetDlgCtrlID(window));
+    if (!number) return;
+    RECT client{};
+    GetClientRect(window, &client);
+    const int knob = px(9), valueWidth = px(56);
+    const int travel = client.right - valueWidth - 2 * knob;
+    if (travel <= 0) return;
+    const int position = std::clamp(x - knob, 0, travel);
+    const int value = number->minimum + static_cast<int>(std::lround(
+        static_cast<double>(position) * (number->maximum - number->minimum) / travel));
+    if (value == numberValue(number->setting)) return;
+    update_(number->setting, static_cast<size_t>(value), {});
+    InvalidateRect(window, nullptr, FALSE);
+}
+
+void Settings::stepSlider(HWND window, int direction) {
+    const auto* number = numberFor(GetDlgCtrlID(window));
+    if (!number) return;
+    const int value = std::clamp(numberValue(number->setting) + direction, number->minimum, number->maximum);
+    if (value == numberValue(number->setting)) return;
+    update_(number->setting, static_cast<size_t>(value), {});
+    InvalidateRect(window, nullptr, FALSE);
+}
+
 void Settings::layout() {
     fit(width, height);
     constexpr int tabWidth = 72, tabGap = 8;
@@ -464,34 +523,23 @@ void Settings::layout() {
     for (auto& heights : heights_) heights.clear();
     constexpr int row = 124, pitch = 44;
     move(FontFamily, 372, row + 7, 264, 320);
-    move(Width, 524, row + pitch + 7, 112, 260);
-    move(FontSize, 524, row + 2 * pitch + 7, 112, 260);
-    move(Rows, 524, row + 3 * pitch + 7, 112, 260);
+    move(Width, 356, row + pitch + 5, 280, 34);
+    move(FontSize, 356, row + 2 * pitch + 5, 280, 34);
+    move(Rows, 356, row + 3 * pitch + 5, 280, 34);
     move(ShowDue, 592, row + 4 * pitch + 9, 44, 26);
     move(DarkText, 592, row + 5 * pitch + 9, 44, 26);
     move(Topmost, 592, 440 + 9, 44, 26);
     move(Hover, 592, 440 + pitch + 9, 44, 26);
     move(Reset, 536, 440 + 2 * pitch + 7, 100, 30);
-    for (const auto id : {FontFamily, Width, Rows, FontSize}) {
-        SendDlgItemMessageW(hwnd_, id, CB_SETITEMHEIGHT, -1, px(22));
-        SendDlgItemMessageW(hwnd_, id, CB_SETITEMHEIGHT, 0, px(30));
-    }
+    SendDlgItemMessageW(hwnd_, FontFamily, CB_SETITEMHEIGHT, -1, px(22));
+    SendDlgItemMessageW(hwnd_, FontFamily, CB_SETITEMHEIGHT, 0, px(30));
     if (finished_) DeleteObject(finished_);
-    finished_ = font_.create(px(15), FW_NORMAL, true);
+    finished_ = font_.create(px(15), FW_NORMAL, true, CLEARTYPE_QUALITY);
     show(page_);
 }
 
 void Settings::refreshOptions() {
-    for (const auto& value : numbers) {
-        const int count = static_cast<int>(SendDlgItemMessageW(hwnd_, value.control, CB_GETCOUNT, 0, 0));
-        for (int i = 0; i < count; ++i) {
-            if (SendDlgItemMessageW(hwnd_, value.control, CB_GETITEMDATA, i, 0) == numberValue(value.setting)) {
-                SendDlgItemMessageW(hwnd_, value.control, CB_SETCURSEL, i, 0);
-                break;
-            }
-        }
-        InvalidateRect(control(value.control), nullptr, FALSE);
-    }
+    for (const auto& number : numbers) InvalidateRect(control(number.control), nullptr, FALSE);
     const auto current = SendDlgItemMessageW(hwnd_, FontFamily, CB_FINDSTRINGEXACT, -1,
                                              reinterpret_cast<LPARAM>(font_.family().c_str()));
     SendDlgItemMessageW(hwnd_, FontFamily, CB_SETCURSEL, current, 0);
@@ -773,6 +821,43 @@ LRESULT CALLBACK Settings::comboProc(HWND window, UINT message, WPARAM wParam, L
     return 0;
 }
 
+LRESULT CALLBACK Settings::sliderProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
+                                     UINT_PTR, DWORD_PTR data) {
+    auto& self = *reinterpret_cast<Settings*>(data);
+    switch (message) {
+    case WM_LBUTTONDOWN:
+        SetFocus(window);
+        SetCapture(window);
+        self.slideTo(window, GET_X_LPARAM(lParam));
+        return 0;
+    case WM_MOUSEMOVE:
+        if (GetCapture() == window) self.slideTo(window, GET_X_LPARAM(lParam));
+        return 0;
+    case WM_LBUTTONUP:
+        if (GetCapture() == window) {
+            self.slideTo(window, GET_X_LPARAM(lParam));
+            ReleaseCapture();
+        }
+        return 0;
+    case WM_CAPTURECHANGED:
+        InvalidateRect(window, nullptr, FALSE);
+        return 0;
+    case WM_KEYDOWN:
+        if (wParam == VK_LEFT || wParam == VK_DOWN) self.stepSlider(window, -1);
+        else if (wParam == VK_RIGHT || wParam == VK_UP) self.stepSlider(window, 1);
+        return 0;
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+        InvalidateRect(window, nullptr, FALSE);
+        return 0;
+    case WM_SETCURSOR:
+        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+        return TRUE;
+    default:
+        return DefSubclassProc(window, message, wParam, lParam);
+    }
+}
+
 void Settings::paint(HDC dc) {
     RECT client{};
     GetClientRect(hwnd_, &client);
@@ -835,7 +920,7 @@ void Settings::draw(const DRAWITEMSTRUCT& item) {
         const bool active = static_cast<size_t>(page_) == index;
         const bool pressed = (item.itemState & ODS_SELECTED) != 0;
         solid(dc, area, paper);
-        text(dc, active ? label_ : body_, titles[index], area,
+        text(dc, body_, titles[index], area,
              active ? accent : pressed ? ink : muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
         if (active) {
             const int center = (area.left + area.right) / 2;
@@ -861,6 +946,8 @@ void Settings::draw(const DRAWITEMSTRUCT& item) {
         if ((item.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT)) == ODS_FOCUS) DrawFocusRect(dc, &area);
     } else if (id == Close) {
         closeButton(item);
+    } else if (id == Width || id == Rows || id == FontSize) {
+        drawSlider(item);
     } else {
         button(item, id == EmptyTrash ? danger : accent, false, paper);
     }
@@ -871,19 +958,7 @@ bool Settings::command(int id, int code) {
         if (code == BN_CLICKED) show(static_cast<Page>(id - NavTasks));
         return true;
     }
-    const auto number = std::find_if(numbers.begin(), numbers.end(), [id](const NumberOption& entry) {
-        return entry.control == id;
-    });
-    if (number != numbers.end()) {
-        if (code == CBN_SELENDOK) {
-            const auto idx = SendDlgItemMessageW(hwnd_, id, CB_GETCURSEL, 0, 0);
-            const auto value = SendDlgItemMessageW(hwnd_, id, CB_GETITEMDATA, idx, 0);
-            if (value >= 0 && value != numberValue(number->setting))
-                update_(number->setting, static_cast<size_t>(value), {});
-            refreshOptions();
-        }
-        return true;
-    }
+    if (id == Width || id == Rows || id == FontSize) return true;
     if (id == FontFamily) {
         if (code != CBN_SELENDOK) return true;
         const auto idx = SendDlgItemMessageW(hwnd_, id, CB_GETCURSEL, 0, 0);
@@ -893,7 +968,7 @@ bool Settings::command(int id, int code) {
             setFonts();
             for (auto& heights : heights_) heights.clear();
             DeleteObject(finished_);
-            finished_ = font_.create(px(15), FW_NORMAL, true);
+            finished_ = font_.create(px(15), FW_NORMAL, true, CLEARTYPE_QUALITY);
         }
         refreshOptions();
         return true;

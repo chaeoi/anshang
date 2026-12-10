@@ -146,7 +146,7 @@ void App::setDpi(UINT dpi) {
     dpi_ = dpi ? dpi : 96;
     for (auto handle : {heading_, body_, completed_, small_}) if (handle) DeleteObject(handle);
     const int text = fontPixels();
-    heading_ = font_.create(dip(std::clamp(text + 6, 18, 34)), FW_SEMIBOLD);
+    heading_ = font_.create(dip(std::clamp(text + 6, 18, 34)), FW_MEDIUM);
     body_ = font_.create(dip(text));
     completed_ = font_.create(dip(text), FW_NORMAL, true);
     small_ = font_.create(dip(std::clamp(text - 3, 9, 22)));

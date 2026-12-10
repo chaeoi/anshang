@@ -35,7 +35,7 @@ fi
 
 sequence_high=$((sequence >> 16))
 sequence_low=$((sequence & 65535))
-mkdir -p "$object_dir" "$portable_dir/data"
+mkdir -p "$object_dir" "$portable_dir"
 cat > "$object_dir/version.h" <<VERSION
 #define ANSHANG_VERSION "$version"
 #define ANSHANG_FILE_VERSION $year,$month,$sequence_high,$sequence_low

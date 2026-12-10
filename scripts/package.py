@@ -14,7 +14,6 @@ def main():
     pending = archive.with_suffix(".zip.tmp")
     with ZipFile(pending, "w", compression=ZIP_DEFLATED) as package:
         package.write(BUILD / "Anshang.exe", "Anshang/Anshang.exe")
-        package.writestr("Anshang/data/", "")
     with ZipFile(pending) as package:
         invalid = package.testzip()
         if invalid:

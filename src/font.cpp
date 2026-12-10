@@ -46,8 +46,8 @@ void Font::setFamily(const std::wstring& family) {
     family_ = L"Segoe UI";
 }
 
-HFONT Font::create(int pixels, int weight, bool strikeout) const {
+HFONT Font::create(int pixels, int weight, bool strikeout, DWORD quality) const {
     return CreateFontW(-pixels, 0, 0, 0, weight, FALSE, FALSE, strikeout, DEFAULT_CHARSET,
-                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, quality,
                        DEFAULT_PITCH | FF_DONTCARE, family_.c_str());
 }
