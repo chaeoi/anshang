@@ -29,10 +29,9 @@ struct PanelSettings {
     bool darkText = false;
     std::wstring fontFamily;
     bool showDue = true;
-    int width = 352;
-    int height = 0;
+    int widthPercent = 100;
     int rows = 15;
-    int fontSize = 18;
+    int fontPercent = 100;
 };
 
 struct State : PanelSettings {

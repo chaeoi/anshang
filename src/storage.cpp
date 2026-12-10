@@ -62,7 +62,7 @@ bool loadLegacy(const fs::path& path, State& state) {
 }
 
 constexpr int applicationId = 0x414E5348;
-constexpr int schemaVersion = 3;
+constexpr int schemaVersion = 4;
 
 constexpr auto panelSchema = R"sql(
     PRAGMA application_id = 0x414E5348;
@@ -107,6 +107,34 @@ constexpr auto displaySchema = R"sql(
     ALTER TABLE panel_settings ADD COLUMN font_size INTEGER NOT NULL DEFAULT 18 CHECK (font_size BETWEEN 12 AND 32);
     ALTER TABLE tasks ADD COLUMN due_date INTEGER CHECK (due_date BETWEEN 16010101 AND 99991231);
     PRAGMA user_version = 3;
+)sql";
+
+constexpr auto percentSchema = R"sql(
+    ALTER TABLE panel_settings RENAME TO panel_settings_legacy;
+    CREATE TABLE panel_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        x INTEGER NOT NULL,
+        y INTEGER NOT NULL,
+        topmost INTEGER NOT NULL CHECK (topmost IN (0, 1)),
+        locked INTEGER NOT NULL CHECK (locked IN (0, 1)),
+        hover_reveal INTEGER NOT NULL CHECK (hover_reveal IN (0, 1)),
+        dark_text INTEGER NOT NULL CHECK (dark_text IN (0, 1)),
+        font_family TEXT NOT NULL CHECK (length(font_family) <= 31),
+        show_due INTEGER NOT NULL DEFAULT 1 CHECK (show_due IN (0, 1)),
+        width_percent INTEGER NOT NULL DEFAULT 100 CHECK (width_percent BETWEEN 50 AND 240),
+        visible_rows INTEGER NOT NULL DEFAULT 15 CHECK (visible_rows BETWEEN 1 AND 40),
+        font_percent INTEGER NOT NULL DEFAULT 100 CHECK (font_percent BETWEEN 50 AND 200)
+    ) STRICT;
+    INSERT INTO panel_settings
+        (id, x, y, topmost, locked, hover_reveal, dark_text, font_family, show_due,
+         width_percent, visible_rows, font_percent)
+    SELECT id, x, y, topmost, locked, hover_reveal, dark_text, font_family, show_due,
+           max(50, min(240, CAST(round(panel_width * 100.0 / 352) AS INTEGER))),
+           max(1, min(40, visible_rows)),
+           max(50, min(200, CAST(round(font_size * 100.0 / 18) AS INTEGER)))
+    FROM panel_settings_legacy;
+    DROP TABLE panel_settings_legacy;
+    PRAGMA user_version = 4;
 )sql";
 
 bool execute(sqlite3* db, const char* sql) {
@@ -211,7 +239,7 @@ bool Storage::load(State& state) {
         Transaction create(db_);
         if (!create.ready() || !execute(db_, "PRAGMA encoding = 'UTF-8'") ||
             !execute(db_, panelSchema) || !execute(db_, taskSchema) || !execute(db_, displaySchema) ||
-            !savePanel(imported)) return false;
+            !execute(db_, percentSchema) || !savePanel(imported)) return false;
         for (auto& task : imported.tasks) if (!add(task)) return false;
         if (!create.commit()) return false;
     } else {
@@ -219,14 +247,15 @@ bool Storage::load(State& state) {
         if (version < schemaVersion) {
             Transaction migration(db_);
             if (!migration.ready() || (version == 1 && !upgradeTasks(db_)) ||
-                !execute(db_, displaySchema) || !migration.commit()) return false;
+                (version <= 2 && !execute(db_, displaySchema)) ||
+                !execute(db_, percentSchema) || !migration.commit()) return false;
         }
     }
 
     State loaded;
     Statement panel(db_, R"sql(
         SELECT x, y, topmost, locked, hover_reveal, dark_text, font_family,
-               show_due, panel_width, panel_height, visible_rows, font_size
+               show_due, width_percent, visible_rows, font_percent
         FROM panel_settings WHERE id = 1
     )sql");
     if (!panel.ready() || panel.step() != SQLITE_ROW) return false;
@@ -238,10 +267,9 @@ bool Storage::load(State& state) {
     loaded.darkText = panel.number(5) != 0;
     loaded.fontFamily = panel.text(6);
     loaded.showDue = panel.number(7) != 0;
-    loaded.width = static_cast<int>(panel.number(8));
-    loaded.height = static_cast<int>(panel.number(9));
-    loaded.rows = static_cast<int>(panel.number(10));
-    loaded.fontSize = static_cast<int>(panel.number(11));
+    loaded.widthPercent = static_cast<int>(panel.number(8));
+    loaded.rows = static_cast<int>(panel.number(9));
+    loaded.fontPercent = static_cast<int>(panel.number(10));
 
     Statement tasks(db_, "SELECT id, title, status, coalesce(prior_status, 1), due_date FROM tasks ORDER BY sort_order");
     if (!tasks.ready()) return false;
@@ -260,15 +288,15 @@ bool Storage::load(State& state) {
 bool Storage::savePanel(const PanelSettings& next) const {
     Statement panel(db_, R"sql(
         UPDATE panel_settings SET x = ?1, y = ?2, topmost = ?3, locked = ?4,
-            hover_reveal = ?5, dark_text = ?6, font_family = ?7, show_due = ?8, panel_width = ?9,
-            panel_height = ?10, visible_rows = ?11, font_size = ?12
+            hover_reveal = ?5, dark_text = ?6, font_family = ?7, show_due = ?8, width_percent = ?9,
+            visible_rows = ?10, font_percent = ?11
         WHERE id = 1
     )sql");
     return panel.ready() && panel.bind(1, next.x) && panel.bind(2, next.y) &&
            panel.bind(3, next.topmost) && panel.bind(4, next.locked) && panel.bind(5, next.hover) &&
            panel.bind(6, next.darkText) && panel.bind(7, next.fontFamily) && panel.bind(8, next.showDue) &&
-           panel.bind(9, next.width) && panel.bind(10, next.height) && panel.bind(11, next.rows) &&
-           panel.bind(12, next.fontSize) && panel.done();
+           panel.bind(9, next.widthPercent) && panel.bind(10, next.rows) &&
+           panel.bind(11, next.fontPercent) && panel.done();
 }
 
 bool Storage::add(Task& task) const {

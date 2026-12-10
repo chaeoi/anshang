@@ -17,11 +17,12 @@ namespace {
 constexpr wchar_t title[] = L"案上";
 constexpr wchar_t windowClass[] = L"Anshang.Portable";
 constexpr int margin = 24, taskLeft = 56;
+constexpr int baseWidth = 352, baseFont = 18;
 constexpr UINT trayMessage = WM_APP + 1;
 constexpr UINT_PTR hoverTimer = 1;
 
 enum class Action : UINT {
-    Move = 1, Top, Lock, Add, ToggleTask, Settings, Exit
+    Move = 1, Top, Lock, Add, ToggleTask, Settings, Exit, Open
 };
 
 struct Button {
@@ -62,7 +63,8 @@ private:
     bool overflow_ = false;
     int rowPitch_ = 0;
     int panelWidth_ = 0;
-    int listTop() const { return dip(std::max(58, state_.fontSize + 36)); }
+    int fontPixels() const { return std::clamp(MulDiv(baseFont, state_.fontPercent, 100), 9, 40); }
+    int listTop() const { return dip(std::max(56, fontPixels() + 34)); }
     int panelHeight_ = 0;
     int modal_ = 0;
     ULONGLONG revealUntil_ = 0;
@@ -114,7 +116,7 @@ bool App::open() {
     if (!RegisterClassExW(&wc)) return false;
     trayRestart_ = RegisterWindowMessageW(L"TaskbarCreated");
     if (!CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, windowClass, title, WS_POPUP,
-                         0, 0, state_.width, 92, nullptr, nullptr, instance_, this)) return false;
+                         0, 0, dip(baseWidth), dip(120), nullptr, nullptr, instance_, this)) return false;
 
     setDpi(GetDpiForWindow(hwnd_));
     place(state_.x, state_.y);
@@ -143,10 +145,11 @@ LRESULT CALLBACK App::bridge(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
 void App::setDpi(UINT dpi) {
     dpi_ = dpi ? dpi : 96;
     for (auto handle : {heading_, body_, completed_, small_}) if (handle) DeleteObject(handle);
-    heading_ = font_.create(dip(std::clamp(state_.fontSize + 7, 19, 27)), FW_SEMIBOLD);
-    body_ = font_.create(dip(state_.fontSize));
-    completed_ = font_.create(dip(state_.fontSize), FW_NORMAL, true);
-    small_ = font_.create(dip(std::clamp(state_.fontSize - 2, 12, 16)));
+    const int text = fontPixels();
+    heading_ = font_.create(dip(std::clamp(text + 6, 18, 34)), FW_SEMIBOLD);
+    body_ = font_.create(dip(text));
+    completed_ = font_.create(dip(text), FW_NORMAL, true);
+    small_ = font_.create(dip(std::clamp(text - 3, 9, 22)));
     sizePanel();
 }
 
@@ -295,21 +298,21 @@ void App::sizePanel() {
     const auto monitor = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
     MONITORINFO limits{sizeof(limits)};
     int maxHeight = dip(1120);
-    panelWidth_ = dip(state_.width);
+    panelWidth_ = dip(std::clamp(MulDiv(baseWidth, state_.widthPercent, 100), 160, 1200));
     if (GetMonitorInfoW(monitor, &limits)) {
         maxHeight = limits.rcWork.bottom - limits.rcWork.top;
         panelWidth_ = std::min<int>(panelWidth_, limits.rcWork.right - limits.rcWork.left);
     }
     const int padding = listTop() + dip(8);
-    const int requested = state_.height ? dip(state_.height) : maxHeight;
-    const int available = std::max(1, std::min(requested, maxHeight) - padding);
-    rowPitch_ = std::min(dip(state_.fontSize + 8), available / 2);
-    rowPitch_ = std::max(1, rowPitch_);
-    const int slots = available / rowPitch_;
-    collectVisibleRows(std::min(state_.rows, slots));
-    if (overflow_ && static_cast<int>(visibleRows_.size()) == slots) visibleRows_.pop_back();
-    const int count = std::max(1, static_cast<int>(visibleRows_.size()) + overflow_);
-    panelHeight_ = state_.height ? std::min(requested, maxHeight) : padding + count * rowPitch_;
+    const int pitch = dip(std::clamp(fontPixels() + 8, 18, 48));
+    const int available = std::max(1, maxHeight - padding);
+    rowPitch_ = std::max(1, std::min(pitch, available / 2));
+    const int slots = std::max(1, std::min(state_.rows, available / rowPitch_));
+    collectVisibleRows(slots);
+    if (slots == 1) overflow_ = false;
+    else if (overflow_ && static_cast<int>(visibleRows_.size()) == slots) visibleRows_.pop_back();
+    const int shown = std::max(1, static_cast<int>(visibleRows_.size()) + (overflow_ ? 1 : 0));
+    panelHeight_ = padding + shown * rowPitch_;
 }
 
 void App::render() {
@@ -331,17 +334,18 @@ void App::render() {
     };
 
     constexpr UINT centeredLine = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
-    const RECT heading = area(margin, 13, 69, 42);
+    const RECT heading = area(margin, 13, std::max(69, fontPixels() * 2 + 12), 42);
     button(Action::Move, heading);
     paint.text(heading_, title, heading, centeredLine, colors.text);
 
     const int right = panelWidth_ - dip(margin);
-    const int smallSize = std::clamp(state_.fontSize - 2, 12, 16);
-    const int labelWidth = dip(4 * smallSize + 8);
+    const int smallSize = std::clamp(fontPixels() - 3, 9, 22);
+    const int labelWidth = panelWidth_ >= dip(150 + smallSize * 4 + 8) ? dip(smallSize * 4 + 8) : 0;
     const RECT add{right - labelWidth - dip(24), dip(17), right, listTop() - dip(7)};
     button(Action::Add, add);
     paint.icon(Icon::Plus, {add.left, add.top, add.left + dip(22), add.bottom}, dip(19), colors.text);
-    paint.text(small_, L"新建待办", {add.left + dip(24), add.top, right, add.bottom}, centeredLine, colors.text);
+    if (labelWidth)
+        paint.text(small_, L"新建待办", {add.left + dip(24), add.top, right, add.bottom}, centeredLine, colors.text);
 
     int top = listTop();
     if (visibleRows_.empty() && !overflow_) {
@@ -357,10 +361,12 @@ void App::render() {
         int textEnd = right;
         if (state_.showDue && task.dueDate) {
             const int dateWidth = dip(smallSize * 6);
-            const auto date = formatDueDate(task.dueDate);
-            paint.text(small_, date, {right - dateWidth, top, right, top + rowPitch_},
-                       centeredLine | DT_RIGHT, colors.quiet);
-            textEnd = right - dateWidth - dip(8);
+            if (right - dateWidth >= dip(taskLeft) + dip(56)) {
+                const auto date = formatDueDate(task.dueDate);
+                paint.text(small_, date, {right - dateWidth, top, right, top + rowPitch_},
+                           centeredLine | DT_RIGHT, colors.quiet);
+                textEnd = right - dateWidth - dip(8);
+            }
         }
         paint.text(done ? completed_ : body_, task.text,
                    {dip(taskLeft), top, textEnd, top + rowPitch_}, centeredLine,
@@ -396,10 +402,9 @@ bool App::updateSetting(Setting setting, size_t index, const std::wstring& famil
     case Setting::Topmost: next.topmost = !next.topmost; break;
     case Setting::Hover: next.hover = !next.hover; break;
     case Setting::ShowDue: next.showDue = !next.showDue; break;
-    case Setting::Width: next.width = static_cast<int>(index); break;
-    case Setting::Height: next.height = static_cast<int>(index); break;
+    case Setting::Width: next.widthPercent = static_cast<int>(index); break;
     case Setting::Rows: next.rows = static_cast<int>(index); break;
-    case Setting::FontSize: next.fontSize = static_cast<int>(index); break;
+    case Setting::FontSize: next.fontPercent = static_cast<int>(index); break;
     case Setting::DarkText: next.darkText = !next.darkText; break;
     case Setting::FontFamily: next.fontFamily = family; break;
     case Setting::ResetPosition:
@@ -447,13 +452,16 @@ void App::invoke(Button button) {
     case Action::Exit: DestroyWindow(hwnd_); return;
     case Action::Move: return;
     case Action::Settings:
+    case Action::Open: {
         ++modal_;
         showSettings(instance_, hwnd_, state_, font_,
                      [this](Setting setting, size_t index, const std::wstring& family) {
                          return updateSetting(setting, index, family);
-                     });
+                     },
+                     button.action == Action::Settings);
         --modal_;
         return;
+    }
     default:
         break;
     }
@@ -497,7 +505,7 @@ void App::trayMenu(POINT at) {
     auto entry = [&](Action action, const wchar_t* label, UINT flags = 0) {
         AppendMenuW(popup, MF_STRING | flags, static_cast<UINT_PTR>(action), label);
     };
-    entry(Action::Settings, L"打开案上…");
+    entry(Action::Settings, L"设置");
     AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
     entry(Action::Lock, state_.locked ? L"解锁" : L"锁定");
     entry(Action::Top, L"置顶", state_.topmost ? MF_CHECKED : 0);
@@ -560,7 +568,9 @@ LRESULT App::dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     case trayMessage:
         if (modal_) return 0;
-        if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
+        if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK) {
+            invoke({Action::Open, {}});
+        } else if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
             POINT at{};
             GetCursorPos(&at);
             trayMenu(at);

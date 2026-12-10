@@ -10,7 +10,7 @@
 #include <unordered_map>
 
 namespace {
-constexpr int width = 632, height = 528, inset = 24;
+constexpr int width = 680, height = 612, inset = 24;
 constexpr COLORREF canvas = RGB(248, 249, 250), paper = RGB(255, 255, 255);
 constexpr COLORREF border = RGB(222, 227, 231), ink = RGB(28, 37, 44), muted = RGB(87, 100, 110);
 constexpr COLORREF accent = RGB(28, 89, 118), selected = RGB(222, 236, 244);
@@ -19,11 +19,11 @@ constexpr COLORREF hover = RGB(233, 239, 244), danger = RGB(169, 41, 52), redTin
 enum class Page { Tasks, Trash, Settings };
 enum Control : int {
     NavTasks = 2101, NavTrash, NavSettings, Topmost, Hover, DarkText, ShowDue, Reset, FontFamily,
-    Width, Height, Rows, FontSize, TaskList, EmptyTrash, DueDate, AddTask
+    Width, Rows, FontSize, TaskList, EmptyTrash, DueDate, AddTask
 };
 constexpr std::array pages{NavTasks, NavTrash, NavSettings};
 constexpr std::array<const wchar_t*, 3> titles{L"待办", L"回收站", L"设置"};
-constexpr std::array options{Topmost, Hover, DarkText, ShowDue, Reset, FontFamily, Width, Height, Rows, FontSize};
+constexpr std::array options{Topmost, Hover, DarkText, ShowDue, Reset, FontFamily, Width, Rows, FontSize};
 
 void solid(HDC dc, RECT rect, COLORREF color) {
     auto brush = CreateSolidBrush(color);
@@ -75,7 +75,8 @@ protected:
     void move(int id, int x, int y, int w, int h);
     void setFonts();
     void fit(int w, int h);
-    void button(const DRAWITEMSTRUCT& item, COLORREF color, bool primary = false);
+    void button(const DRAWITEMSTRUCT& item, COLORREF color, bool primary = false,
+                COLORREF backdrop = canvas);
     virtual void initialize() = 0;
     virtual void layout() = 0;
     virtual void paint(HDC dc) = 0;
@@ -97,10 +98,10 @@ void Dialog::move(int id, int x, int y, int w, int h) {
 void Dialog::setFonts() {
     const auto previous = body_;
     for (auto handle : {heading_, label_, caption_}) if (handle) DeleteObject(handle);
-    heading_ = font_.create(px(28), FW_SEMIBOLD);
-    label_ = font_.create(px(15), FW_SEMIBOLD);
-    body_ = font_.create(px(15));
-    caption_ = font_.create(px(13));
+    heading_ = font_.create(px(24), FW_SEMIBOLD);
+    label_ = font_.create(px(14), FW_SEMIBOLD);
+    body_ = font_.create(px(14));
+    caption_ = font_.create(px(12));
     EnumChildWindows(hwnd_, [](HWND child, LPARAM handle) -> BOOL {
         SendMessageW(child, WM_SETFONT, static_cast<WPARAM>(handle), FALSE);
         return TRUE;
@@ -128,11 +129,11 @@ void Dialog::fit(int w, int h) {
     SetWindowPos(hwnd_, nullptr, x, y, wpx, hpx, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
-void Dialog::button(const DRAWITEMSTRUCT& item, COLORREF color, bool primary) {
+void Dialog::button(const DRAWITEMSTRUCT& item, COLORREF color, bool primary, COLORREF backdrop) {
     const bool disabled = (item.itemState & ODS_DISABLED) != 0;
     const bool pressed = (item.itemState & ODS_SELECTED) != 0;
-    solid(item.hDC, item.rcItem, canvas);
-    const auto fill = disabled ? canvas : primary ? (pressed ? RGB(22, 77, 55) : accent) : pressed ? hover : paper;
+    solid(item.hDC, item.rcItem, backdrop);
+    const auto fill = disabled ? backdrop : primary ? (pressed ? RGB(22, 77, 55) : accent) : pressed ? hover : paper;
     round(item.hDC, item.rcItem, px(7), fill, primary && !disabled ? fill : border);
     wchar_t label[64]{};
     GetWindowTextW(item.hwndItem, label, static_cast<int>(std::size(label)));
@@ -208,14 +209,17 @@ struct NumberOption {
     int control;
     Setting setting;
     int minimum, maximum, step;
-    const wchar_t* unit;
+    bool percent;
 };
 constexpr std::array numbers{
-    NumberOption{Width, Setting::Width, 240, 840, 20, L" 像素"},
-    NumberOption{Height, Setting::Height, 160, 1120, 40, L" 像素"},
-    NumberOption{Rows, Setting::Rows, 1, 40, 1, L" 条"},
-    NumberOption{FontSize, Setting::FontSize, 12, 32, 1, L" 像素"}
+    NumberOption{Width, Setting::Width, 50, 240, 10, true},
+    NumberOption{Rows, Setting::Rows, 1, 40, 1, false},
+    NumberOption{FontSize, Setting::FontSize, 50, 200, 10, true}
 };
+
+std::wstring numberLabel(const NumberOption& option, int value) {
+    return option.percent ? std::to_wstring(value) + L"%" : std::to_wstring(value) + L" 条";
+}
 
 constexpr UINT wrap = DT_WORDBREAK | DT_EDITCONTROL;
 
@@ -254,8 +258,8 @@ void glyph(HDC dc, RECT bounds, Glyph icon, COLORREF color) {
 
 class Settings final : public Dialog {
 public:
-    Settings(const State& state, const Font& font, UpdateSetting update)
-        : Dialog(font), state_(state), update_(std::move(update)) {}
+    Settings(const State& state, const Font& font, UpdateSetting update, bool openSettingsPage)
+        : Dialog(font), state_(state), update_(std::move(update)), page_(openSettingsPage ? Page::Settings : Page::Tasks) {}
     ~Settings() override { if (finished_) DeleteObject(finished_); }
 
 private:
@@ -276,7 +280,7 @@ private:
     std::optional<Hit> hoverRow_, pressedRow_;
     HWND tip_ = nullptr;
 
-    int initialFocus() const override { return NavTasks; }
+    int initialFocus() const override { return page_ == Page::Settings ? NavSettings : NavTasks; }
     void initialize() override;
     void layout() override;
     void paint(HDC dc) override;
@@ -315,19 +319,18 @@ void Settings::initialize() {
     for (const auto& number : numbers)
         addControl(number.control, L"COMBOBOX", L"", CBS_DROPDOWNLIST | CBS_HASSTRINGS | CBS_OWNERDRAWFIXED | WS_VSCROLL);
 
-    for (const auto id : {Width, Height, Rows, FontSize}) {
-        SetWindowSubclass(control(id), comboProc, 1, reinterpret_cast<DWORD_PTR>(this));
-        const auto& range = numbers[id - Width];
-        const auto add = [&](int value, const std::wstring& label) {
-            const auto idx = SendDlgItemMessageW(hwnd_, id, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
-            if (idx >= 0) SendDlgItemMessageW(hwnd_, id, CB_SETITEMDATA, idx, value);
+    for (const auto& number : numbers) {
+        SetWindowSubclass(control(number.control), comboProc, 1, reinterpret_cast<DWORD_PTR>(this));
+        const int current = numberValue(number.setting);
+        const auto add = [&](int value) {
+            const auto label = numberLabel(number, value);
+            const auto idx = SendDlgItemMessageW(hwnd_, number.control, CB_ADDSTRING, 0,
+                                                 reinterpret_cast<LPARAM>(label.c_str()));
+            if (idx >= 0) SendDlgItemMessageW(hwnd_, number.control, CB_SETITEMDATA, idx, value);
         };
-        if (id == Height) add(0, L"自动");
-        const int current = numberValue(range.setting);
-        for (int value = range.minimum; value <= range.maximum; ++value) {
-            if ((value - range.minimum) % range.step == 0 || value == current)
-                add(value, std::to_wstring(value) + range.unit);
-        }
+        for (int value = number.minimum; value <= number.maximum; value += number.step) add(value);
+        if (current < number.minimum || current > number.maximum ||
+            (current - number.minimum) % number.step != 0) add(current);
     }
 
     const HWND list = control(TaskList);
@@ -344,33 +347,36 @@ void Settings::initialize() {
 
 int Settings::numberValue(Setting setting) const {
     switch (setting) {
-    case Setting::Width: return state_.width;
-    case Setting::Height: return state_.height;
+    case Setting::Width: return state_.widthPercent;
     case Setting::Rows: return state_.rows;
-    case Setting::FontSize: return state_.fontSize;
+    case Setting::FontSize: return state_.fontPercent;
     default: return 0;
     }
 }
 
 void Settings::layout() {
     fit(width, height);
+    constexpr int tabWidth = 76, tabGap = 8;
     for (size_t i = 0; i < pages.size(); ++i)
-        move(pages[i], 118 + 92 * static_cast<int>(i), 16, 88, 34);
-    move(EmptyTrash, width - inset - 114, 81, 114, 33);
-    move(TaskList, inset, 131, width - 2 * inset, 372);
-    listWidth_ = px(width - 2 * inset) - GetSystemMetricsForDpi(SM_CXVSCROLL, dpi_);
+        move(pages[i], width - inset - 3 * tabWidth - 2 * tabGap +
+                        static_cast<int>(i) * (tabWidth + tabGap), 10, tabWidth, 44);
+    move(EmptyTrash, width - 44 - 114, 93, 114, 30);
+    move(TaskList, 44, 130, width - 88, 434);
+    listWidth_ = px(width - 88) - GetSystemMetricsForDpi(SM_CXVSCROLL, dpi_);
     for (auto& heights : heights_) heights.clear();
-    move(FontFamily, 332, 122, 264, 242);
-    for (size_t i = 0; i < numbers.size(); ++i)
-        move(numbers[i].control, 463, 157 + 34 * static_cast<int>(i), 133, 214);
-    move(ShowDue, 551, 296, 45, 28);
-    move(DarkText, 551, 330, 45, 28);
-    move(Topmost, 551, 394, 45, 28);
-    move(Hover, 551, 428, 45, 28);
-    move(Reset, 490, 462, 106, 28);
-    for (const auto id : {FontFamily, Width, Height, Rows, FontSize}) {
-        SendDlgItemMessageW(hwnd_, id, CB_SETITEMHEIGHT, -1, px(21));
-        SendDlgItemMessageW(hwnd_, id, CB_SETITEMHEIGHT, 0, px(28));
+    constexpr int row = 124, pitch = 44;
+    move(FontFamily, 372, row + 7, 264, 320);
+    move(Width, 524, row + pitch + 7, 112, 260);
+    move(FontSize, 524, row + 2 * pitch + 7, 112, 260);
+    move(Rows, 524, row + 3 * pitch + 7, 112, 260);
+    move(ShowDue, 592, row + 4 * pitch + 9, 44, 26);
+    move(DarkText, 592, row + 5 * pitch + 9, 44, 26);
+    move(Topmost, 592, 440 + 9, 44, 26);
+    move(Hover, 592, 440 + pitch + 9, 44, 26);
+    move(Reset, 536, 440 + 2 * pitch + 7, 100, 30);
+    for (const auto id : {FontFamily, Width, Rows, FontSize}) {
+        SendDlgItemMessageW(hwnd_, id, CB_SETITEMHEIGHT, -1, px(22));
+        SendDlgItemMessageW(hwnd_, id, CB_SETITEMHEIGHT, 0, px(30));
     }
     if (finished_) DeleteObject(finished_);
     finished_ = font_.create(px(15), FW_NORMAL, true);
@@ -656,12 +662,12 @@ LRESULT CALLBACK Settings::comboProc(HWND window, UINT message, WPARAM wParam, L
     RECT client{};
     GetClientRect(window, &client);
     solid(dc, client, paper);
-    round(dc, client, self.px(7), canvas, GetFocus() == window ? accent : border);
+    round(dc, client, self.px(7), paper, GetFocus() == window ? accent : border);
     wchar_t value[LF_FACESIZE]{};
     const auto choice = SendMessageW(window, CB_GETCURSEL, 0, 0);
     if (choice >= 0) SendMessageW(window, CB_GETLBTEXT, choice, reinterpret_cast<LPARAM>(value));
     const auto edge = client.right - self.px(28);
-    text(dc, self.body_, value, {self.px(10), 0, edge, client.bottom}, ink,
+    text(dc, self.body_, value, {self.px(10), 0, edge - self.px(4), client.bottom}, ink,
          DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     const int mid = client.bottom / 2;
     glyph(dc, {edge, mid - self.px(8), edge + self.px(19), mid + self.px(8)}, Glyph::Chevron, muted);
@@ -673,39 +679,39 @@ void Settings::paint(HDC dc) {
     RECT client{};
     GetClientRect(hwnd_, &client);
     solid(dc, client, canvas);
-    solid(dc, rect(0, 0, width, 63), paper);
-    solid(dc, rect(inset, 62, width - 2 * inset, 1), border);
-    text(dc, heading_, L"案上", rect(inset, 11, 92, 44), ink);
-    const auto title = titles[static_cast<size_t>(page_)];
-    text(dc, heading_, title, rect(inset, 73, 230, 44), ink);
+    solid(dc, rect(0, 0, width, 64), paper);
+    solid(dc, rect(0, 63, width, 1), border);
+    text(dc, heading_, L"案上", rect(inset, 12, 180, 40), ink);
+
+    constexpr int row = 124, pitch = 44;
+    const auto divider = [&](int y) { solid(dc, rect(44, y, width - 88, 1), border); };
 
     if (page_ == Page::Settings) {
-        round(dc, rect(inset, 116, width - 2 * inset, 246), px(12), paper, border);
-        round(dc, rect(inset, 386, width - 2 * inset, 109), px(12), paper, border);
-        text(dc, label_, L"桌面行为", rect(inset, 363, 200, 21), muted);
-        constexpr std::array<const wchar_t*, 7> labels{
-            L"界面字体", L"面板宽度", L"面板高度", L"最多显示", L"桌面字号", L"显示截止日期", L"深色桌面文字"
+        round(dc, rect(inset, 84, width - 2 * inset, 304), px(12), paper, border);
+        text(dc, label_, L"外观", rect(44, 96, 200, 24), muted);
+        constexpr std::array<const wchar_t*, 6> visual{
+            L"界面字体", L"面板宽度", L"桌面字号", L"最多显示", L"显示截止日期", L"深色桌面文字"
         };
-        for (size_t i = 0; i < labels.size(); ++i) {
-            const int y = 116 + 34 * static_cast<int>(i);
-            text(dc, body_, labels[i], rect(39, y + 2, 235, 34), ink);
-            if (i) solid(dc, rect(39, y + 4, width - 78, 1), border);
+        for (size_t i = 0; i < visual.size(); ++i) {
+            const int top = row + static_cast<int>(i) * pitch;
+            text(dc, body_, visual[i], rect(44, top, 300, pitch), ink);
+            if (i) divider(top);
         }
+        round(dc, rect(inset, 400, width - 2 * inset, 188), px(12), paper, border);
+        text(dc, label_, L"桌面行为", rect(44, 412, 200, 24), muted);
         constexpr std::array<const wchar_t*, 3> behavior{L"始终置顶", L"鼠标悬停时显示", L"面板位置"};
         for (size_t i = 0; i < behavior.size(); ++i) {
-            const int y = 390 + 34 * static_cast<int>(i);
-            text(dc, body_, behavior[i], rect(39, y + 1, 200, 34), ink);
-            if (i) solid(dc, rect(39, y, width - 78, 1), border);
+            const int top = 440 + static_cast<int>(i) * pitch;
+            text(dc, body_, behavior[i], rect(44, top, 300, pitch), ink);
+            if (i) divider(top);
         }
         return;
     }
 
-    solid(dc, rect(inset, 129, width - 2 * inset, 374), paper);
-    solid(dc, rect(inset, 129, width - 2 * inset, 1), border);
+    round(dc, rect(inset, 84, width - 2 * inset, 504), px(12), paper, border);
     const auto count = page_ == Page::Trash ? std::to_wstring(rows_.size()) + L" 项" :
         std::to_wstring(pending_) + L" 待办  /  " + std::to_wstring(rows_.size() - pending_) + L" 已完成";
-    text(dc, caption_, count, rect(width - inset - 275 - (page_ == Page::Trash && !rows_.empty() ? 128 : 0),
-                                   86, 275, 25), muted, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+    text(dc, caption_, count, rect(44, 96, 320, 26), muted);
 }
 
 void Settings::draw(const DRAWITEMSTRUCT& item) {
@@ -726,19 +732,13 @@ void Settings::draw(const DRAWITEMSTRUCT& item) {
         const auto index = id - NavTasks;
         const bool active = static_cast<size_t>(page_) == index;
         solid(dc, area, paper);
-        if (active || (item.itemState & ODS_SELECTED)) {
-            round(dc, area, px(16), selected, RGB(200, 220, 232));
-            solid(dc, {area.left + px(16), area.top + px(2), area.right - px(16), area.top + px(3)},
-                  RGB(245, 251, 255));
-        }
-        text(dc, active ? label_ : body_, titles[index], area, active ? accent : muted,
+        if (active || (item.itemState & ODS_SELECTED)) round(dc, area, px(22), accent, accent);
+        text(dc, active ? label_ : body_, titles[index], area, active ? paper : muted,
              DT_SINGLELINE | DT_VCENTER | DT_CENTER);
         if ((item.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT)) == ODS_FOCUS) {
             auto focus = area;
-            InflateRect(&focus, -px(5), -px(4));
-            round(dc, focus, px(12), active ? selected : paper, active ? accent : border);
-            text(dc, active ? label_ : body_, titles[index], area, active ? accent : muted,
-                 DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+            InflateRect(&focus, -px(4), -px(4));
+            round(dc, focus, px(18), active ? accent : paper, active ? paper : border);
         }
     } else if (id == Topmost || id == Hover || id == DarkText || id == ShowDue) {
         const bool on = id == Topmost ? state_.topmost : id == Hover ? state_.hover :
@@ -751,7 +751,7 @@ void Settings::draw(const DRAWITEMSTRUCT& item) {
         round(dc, knob, px(6), paper, on ? paper : muted);
         if ((item.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT)) == ODS_FOCUS) DrawFocusRect(dc, &area);
     } else {
-        button(item, id == EmptyTrash ? danger : accent);
+        button(item, id == EmptyTrash ? danger : accent, false, paper);
     }
 }
 
@@ -834,22 +834,22 @@ void TaskEditor::initialize() {
 }
 
 void TaskEditor::layout() {
-    fit(480, 303);
-    move(IDC_TASK, 39, 82, 402, 90);
-    move(DueDate, 158, 208, 154, 26);
-    move(IDCANCEL, 276, 253, 76, 35);
-    move(AddTask, 364, 253, 92, 35);
+    fit(500, 320);
+    move(IDC_TASK, 38, 78, 424, 108);
+    move(DueDate, 110, 232, 160, 28);
+    move(IDCANCEL, 300, 272, 84, 34);
+    move(AddTask, 392, 272, 84, 34);
 }
 
 void TaskEditor::paint(HDC dc) {
     RECT client{};
     GetClientRect(hwnd_, &client);
     solid(dc, client, canvas);
-    text(dc, heading_, L"新建待办", rect(24, 16, 432, 40), ink);
-    round(dc, rect(24, 68, 432, 125), px(12), paper, GetFocus() == control(IDC_TASK) ? accent : border);
+    text(dc, heading_, L"新建待办", rect(24, 16, 452, 40), ink);
+    round(dc, rect(24, 64, 452, 136), px(12), paper, GetFocus() == control(IDC_TASK) ? accent : border);
     const auto count = std::to_wstring(GetWindowTextLengthW(control(IDC_TASK))) + L" / 500";
-    text(dc, caption_, count, rect(29, 258, 112, 25), muted);
-    text(dc, body_, L"截止日期（选填）", rect(25, 206, 132, 28), ink);
+    text(dc, caption_, count, rect(38, 202, 160, 22), muted);
+    text(dc, body_, L"截止日期", rect(24, 232, 80, 28), ink);
 }
 
 std::wstring TaskEditor::value() const {
@@ -868,10 +868,10 @@ bool TaskEditor::command(int id, int code) {
     if (id == IDC_TASK) {
         if (code == EN_CHANGE) {
             EnableWindow(control(AddTask), !value().empty());
-            const auto count = rect(29, 258, 112, 25);
+            const auto count = rect(38, 202, 160, 22);
             InvalidateRect(hwnd_, &count, FALSE);
         } else if (code == EN_SETFOCUS || code == EN_KILLFOCUS) {
-            const auto frame = rect(24, 68, 432, 125);
+            const auto frame = rect(24, 64, 452, 136);
             InvalidateRect(hwnd_, &frame, FALSE);
         }
         return true;
@@ -887,8 +887,9 @@ bool TaskEditor::command(int id, int code) {
 }
 }
 
-void showSettings(HINSTANCE instance, HWND owner, const State& state, const Font& font, UpdateSetting update) {
-    Settings settings(state, font, std::move(update));
+void showSettings(HINSTANCE instance, HWND owner, const State& state, const Font& font, UpdateSetting update,
+                  bool openSettingsPage) {
+    Settings settings(state, font, std::move(update), openSettingsPage);
     DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_SETTINGS), owner, Dialog::procedure,
                     reinterpret_cast<LPARAM>(static_cast<Dialog*>(&settings)));
 }
