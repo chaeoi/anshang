@@ -3,6 +3,8 @@
 
 #include <commctrl.h>
 #include <windowsx.h>
+#include <objidl.h>
+#include <gdiplus.h>
 #include <algorithm>
 #include <array>
 #include <cwctype>
@@ -31,16 +33,88 @@ void solid(HDC dc, RECT rect, COLORREF color) {
     DeleteObject(brush);
 }
 
+namespace aa {
+Gdiplus::Color color(COLORREF value) {
+    return Gdiplus::Color(255, GetRValue(value), GetGValue(value), GetBValue(value));
+}
+
+// GDI batches its output; flush it so GDI+ blends against the pixels already painted.
+void prepare(Gdiplus::Graphics& graphics, HDC dc) {
+    GdiFlush();
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+    graphics.SetCompositingQuality(Gdiplus::CompositingQualityHighQuality);
+    RECT clip{};
+    if (GetClipBox(dc, &clip) != ERROR && clip.right > clip.left && clip.bottom > clip.top)
+        graphics.SetClip(Gdiplus::RectF(static_cast<float>(clip.left), static_cast<float>(clip.top),
+                                        static_cast<float>(clip.right - clip.left),
+                                        static_cast<float>(clip.bottom - clip.top)),
+                         Gdiplus::CombineModeReplace);
+}
+
+void roundedPath(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& box, float radius) {
+    const float r = std::min({radius, box.Width / 2.0f, box.Height / 2.0f});
+    if (r <= 0.0f) {
+        path.AddRectangle(box);
+        return;
+    }
+    const float diameter = r * 2.0f;
+    path.AddArc(box.X, box.Y, diameter, diameter, 180.0f, 90.0f);
+    path.AddArc(box.GetRight() - diameter, box.Y, diameter, diameter, 270.0f, 90.0f);
+    path.AddArc(box.GetRight() - diameter, box.GetBottom() - diameter, diameter, diameter, 0.0f, 90.0f);
+    path.AddArc(box.X, box.GetBottom() - diameter, diameter, diameter, 90.0f, 90.0f);
+    path.CloseFigure();
+}
+
+Gdiplus::RectF pixelBox(const RECT& rect) {
+    return {static_cast<float>(rect.left), static_cast<float>(rect.top),
+            static_cast<float>(rect.right - rect.left), static_cast<float>(rect.bottom - rect.top)};
+}
+
+// Keep hairlines one design pixel wide on high-DPI screens.
+float thickness(HDC dc) {
+    UINT dpi = 0;
+    if (const HWND window = WindowFromDC(dc)) dpi = GetDpiForWindow(window);
+    if (!dpi) {
+        const int caps = GetDeviceCaps(dc, LOGPIXELSY);
+        dpi = caps > 0 ? static_cast<UINT>(caps) : 96;
+    }
+    return static_cast<float>(std::max(1, MulDiv(1, static_cast<int>(dpi), 96)));
+}
+}
+
 void round(HDC dc, RECT rect, int radius, COLORREF fill, COLORREF outline) {
-    const auto brush = CreateSolidBrush(fill);
-    const auto pen = CreatePen(PS_SOLID, 1, outline);
-    const auto oldBrush = SelectObject(dc, brush);
-    const auto oldPen = SelectObject(dc, pen);
-    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
-    SelectObject(dc, oldBrush);
-    SelectObject(dc, oldPen);
-    DeleteObject(brush);
-    DeleteObject(pen);
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+    Gdiplus::Graphics graphics(dc);
+    aa::prepare(graphics, dc);
+    const auto box = aa::pixelBox(rect);
+    Gdiplus::GraphicsPath path;
+    aa::roundedPath(path, box, static_cast<float>(radius));
+    Gdiplus::SolidBrush brush(aa::color(fill));
+    if (outline == fill) {
+        graphics.FillPath(&brush, &path);
+        return;
+    }
+    // Border first, then the fill inset by one design pixel, so the outline stays crisp and inside the shape.
+    Gdiplus::SolidBrush edge(aa::color(outline));
+    graphics.FillPath(&edge, &path);
+    const float stroke = aa::thickness(dc);
+    Gdiplus::RectF inner(box.X + stroke, box.Y + stroke, box.Width - 2.0f * stroke, box.Height - 2.0f * stroke);
+    if (inner.Width <= 0.0f || inner.Height <= 0.0f) return;
+    Gdiplus::GraphicsPath inside;
+    aa::roundedPath(inside, inner, std::max(0.0f, static_cast<float>(radius) - stroke));
+    graphics.FillPath(&brush, &inside);
+}
+
+void outline(HDC dc, RECT rect, int radius, COLORREF color) {
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+    Gdiplus::Graphics graphics(dc);
+    aa::prepare(graphics, dc);
+    Gdiplus::GraphicsPath path;
+    aa::roundedPath(path, aa::pixelBox(rect), static_cast<float>(radius));
+    Gdiplus::Pen pen(aa::color(color), 2.0f * aa::thickness(dc));
+    pen.SetAlignment(Gdiplus::PenAlignmentInset);
+    graphics.DrawPath(&pen, &path);
 }
 
 void text(HDC dc, HFONT font, std::wstring_view value, RECT rect, COLORREF color,
@@ -235,14 +309,18 @@ enum class Glyph { Trash, Restore, Done, Pending, Chevron, Close };
 
 void glyph(HDC dc, RECT bounds, Glyph icon, COLORREF color) {
     const int size = std::min(bounds.right - bounds.left, bounds.bottom - bounds.top);
-    const int x = (bounds.left + bounds.right - size) / 2;
-    const int y = (bounds.top + bounds.bottom - size) / 2;
-    const auto pen = CreatePen(PS_SOLID, std::max(1, size / 10), color);
-    const auto oldPen = SelectObject(dc, pen);
-    const auto oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    const auto line = [&](int x1, int y1, int x2, int y2) {
-        MoveToEx(dc, x + MulDiv(x1, size, 20), y + MulDiv(y1, size, 20), nullptr);
-        LineTo(dc, x + MulDiv(x2, size, 20), y + MulDiv(y2, size, 20));
+    if (size <= 2) return;
+    Gdiplus::Graphics graphics(dc);
+    aa::prepare(graphics, dc);
+    graphics.TranslateTransform((bounds.left + bounds.right - size) / 2.0f,
+                                (bounds.top + bounds.bottom - size) / 2.0f);
+    graphics.ScaleTransform(static_cast<float>(size) / 20.0f, static_cast<float>(size) / 20.0f);
+    Gdiplus::Pen pen(aa::color(color), 1.9f);
+    pen.SetStartCap(Gdiplus::LineCapRound);
+    pen.SetEndCap(Gdiplus::LineCapRound);
+    pen.SetLineJoin(Gdiplus::LineJoinRound);
+    const auto line = [&](float x1, float y1, float x2, float y2) {
+        graphics.DrawLine(&pen, x1, y1, x2, y2);
     };
     if (icon == Glyph::Trash) {
         line(3, 5, 17, 5); line(8, 3, 12, 3);
@@ -257,13 +335,11 @@ void glyph(HDC dc, RECT bounds, Glyph icon, COLORREF color) {
     } else if (icon == Glyph::Close) {
         line(6, 6, 14, 14); line(14, 6, 6, 14);
     } else {
-        const int edge = size / 5;
-        RoundRect(dc, x + edge, y + edge, x + size - edge, y + size - edge, edge, edge);
-        if (icon == Glyph::Done) { line(6, 10, 9, 13); line(9, 13, 14, 7); }
+        Gdiplus::GraphicsPath box;
+        aa::roundedPath(box, Gdiplus::RectF(4.0f, 4.0f, 12.0f, 12.0f), 3.5f);
+        graphics.DrawPath(&pen, &box);
+        if (icon == Glyph::Done) { line(6.5f, 10, 9, 12.5f); line(9, 12.5f, 14, 7); }
     }
-    SelectObject(dc, oldBrush);
-    SelectObject(dc, oldPen);
-    DeleteObject(pen);
 }
 
 void Dialog::closeButton(const DRAWITEMSTRUCT& item) {
@@ -769,7 +845,7 @@ void Settings::draw(const DRAWITEMSTRUCT& item) {
         if ((item.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT)) == ODS_FOCUS) {
             auto focus = area;
             InflateRect(&focus, -px(4), -px(4));
-            round(dc, focus, px(8), paper, border);
+            outline(dc, focus, px(8), accent);
         }
     } else if (id == Topmost || id == Hover || id == DarkText || id == ShowDue) {
         const bool on = id == Topmost ? state_.topmost : id == Hover ? state_.hover :
