@@ -31,6 +31,8 @@ struct PanelSettings {
     bool showDue = true;
     int widthPercent = 100;
     int rows = 15;
+    int titlePercent = 100;
+    int entryPercent = 100;
     int fontPercent = 100;
 };
 

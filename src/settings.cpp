@@ -22,11 +22,12 @@ constexpr COLORREF hover = RGB(233, 239, 244), danger = RGB(169, 41, 52), redTin
 enum class Page { Tasks, Trash, Settings };
 enum Control : int {
     Close = 2100, NavTasks, NavTrash, NavSettings, Topmost, Hover, DarkText, ShowDue, Reset, FontFamily,
-    Width, Rows, FontSize, TaskList, EmptyTrash, DueDate, AddTask
+    Width, Rows, FontSize, TitleFontSize, EntryFontSize, TaskList, EmptyTrash, NewTask, DueDate, AddTask
 };
 constexpr std::array pages{NavTasks, NavTrash, NavSettings};
 constexpr std::array<const wchar_t*, 3> titles{L"待办", L"回收站", L"设置"};
-constexpr std::array options{Topmost, Hover, DarkText, ShowDue, Reset, FontFamily, Width, Rows, FontSize};
+constexpr std::array options{Topmost, Hover, DarkText, ShowDue, Reset, FontFamily, Width, Rows, FontSize,
+                             TitleFontSize, EntryFontSize};
 
 void solid(HDC dc, RECT rect, COLORREF color) {
     auto brush = CreateSolidBrush(color);
@@ -160,6 +161,8 @@ protected:
     virtual void draw(const DRAWITEMSTRUCT& item) = 0;
     virtual int initialFocus() const = 0;
     virtual bool wheel(WPARAM, LPARAM) { return false; }
+    virtual bool mouse(UINT, WPARAM, LPARAM) { return false; }
+    virtual bool draggable() const { return true; }
 };
 
 void Dialog::addControl(int id, const wchar_t* type, const wchar_t* label, DWORD style, DWORD extended) {
@@ -232,7 +235,8 @@ INT_PTR CALLBACK Dialog::procedure(HWND dialog, UINT message, WPARAM wParam, LPA
         self->initialize();
         self->setFonts();
         self->layout();
-        SetFocus(self->control(self->initialFocus()));
+        if (const auto focus = self->control(self->initialFocus())) SetFocus(focus);
+        else SetFocus(dialog);
         SendMessageW(dialog, WM_CHANGEUISTATE, MAKEWPARAM(UIS_SET, UISF_HIDEFOCUS), 0);
         return FALSE;
     }
@@ -250,7 +254,16 @@ INT_PTR CALLBACK Dialog::procedure(HWND dialog, UINT message, WPARAM wParam, LPA
         return TRUE;
     case WM_MOUSEWHEEL:
         return self->wheel(wParam, lParam);
+    case WM_MOUSEMOVE:
+    case WM_LBUTTONDOWN:
+    case WM_CAPTURECHANGED:
+        if (self->mouse(message, wParam, lParam)) return TRUE;
+        return FALSE;
+    case WM_ACTIVATE:
+        self->mouse(message, wParam, lParam);
+        return FALSE;
     case WM_NCHITTEST: {
+        if (!self->draggable()) return HTCLIENT;
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         ScreenToClient(dialog, &point);
         return point.y >= 0 && point.y < static_cast<int>(self->px(64)) ? HTCAPTION : HTCLIENT;
@@ -296,8 +309,10 @@ struct NumberOption {
 };
 constexpr std::array numbers{
     NumberOption{Width, Setting::Width, 50, 240, true},
-    NumberOption{Rows, Setting::Rows, 1, 40, false},
-    NumberOption{FontSize, Setting::FontSize, 50, 200, true}
+    NumberOption{TitleFontSize, Setting::TitleFontSize, 50, 200, true},
+    NumberOption{EntryFontSize, Setting::EntryFontSize, 50, 200, true},
+    NumberOption{FontSize, Setting::FontSize, 50, 200, true},
+    NumberOption{Rows, Setting::Rows, 1, 40, false}
 };
 
 std::wstring numberLabel(const NumberOption& option, int value) {
@@ -306,7 +321,7 @@ std::wstring numberLabel(const NumberOption& option, int value) {
 
 constexpr UINT wrap = DT_WORDBREAK | DT_EDITCONTROL;
 
-enum class Glyph { Trash, Restore, Done, Pending, Chevron, Close };
+enum class Glyph { Trash, Restore, Done, Pending, Chevron, ChevronLeft, ChevronRight, Close, Calendar };
 
 void glyph(HDC dc, RECT bounds, Glyph icon, COLORREF color) {
     const int size = std::min(bounds.right - bounds.left, bounds.bottom - bounds.top);
@@ -333,6 +348,13 @@ void glyph(HDC dc, RECT bounds, Glyph icon, COLORREF color) {
         line(16, 14, 14, 16); line(14, 16, 8, 16);
     } else if (icon == Glyph::Chevron) {
         line(5, 8, 10, 13); line(10, 13, 15, 8);
+    } else if (icon == Glyph::ChevronLeft) {
+        line(12, 6, 7, 10); line(7, 10, 12, 14);
+    } else if (icon == Glyph::ChevronRight) {
+        line(8, 6, 13, 10); line(13, 10, 8, 14);
+    } else if (icon == Glyph::Calendar) {
+        line(4, 7, 4, 16); line(16, 7, 16, 16); line(4, 16, 16, 16);
+        line(4, 10, 16, 10); line(7, 3, 7, 6); line(13, 3, 13, 6);
     } else if (icon == Glyph::Close) {
         line(6, 6, 14, 14); line(14, 6, 6, 14);
     } else {
@@ -354,8 +376,9 @@ void Dialog::closeButton(const DRAWITEMSTRUCT& item) {
 
 class Settings final : public Dialog {
 public:
-    Settings(const State& state, const Font& font, UpdateSetting update, bool openSettingsPage)
-        : Dialog(font), state_(state), update_(std::move(update)), page_(openSettingsPage ? Page::Settings : Page::Tasks) {}
+    Settings(const State& state, const Font& font, UpdateSetting update, InsertTask insert, bool openSettingsPage)
+        : Dialog(font), state_(state), update_(std::move(update)), insert_(std::move(insert)),
+          page_(openSettingsPage ? Page::Settings : Page::Tasks) {}
     ~Settings() override { if (finished_) DeleteObject(finished_); }
 
 private:
@@ -367,6 +390,7 @@ private:
     };
     const State& state_;
     UpdateSetting update_;
+    InsertTask insert_;
     Page page_ = Page::Tasks;
     std::vector<Row> rows_;
     std::array<std::unordered_map<std::int64_t, int>, 2> heights_;
@@ -408,6 +432,7 @@ void Settings::initialize() {
         addControl(pages[i], L"BUTTON", titles[i], BS_OWNERDRAW | WS_VISIBLE);
     addControl(Close, L"BUTTON", L"", BS_OWNERDRAW | WS_VISIBLE);
     addControl(EmptyTrash, L"BUTTON", L"清空回收站", BS_OWNERDRAW);
+    addControl(NewTask, L"BUTTON", L"新建待办", BS_OWNERDRAW);
     addControl(TaskList, L"STATIC", L"", WS_VISIBLE | WS_VSCROLL | SS_NOTIFY);
     SetWindowSubclass(control(TaskList), listProc, 1, reinterpret_cast<DWORD_PTR>(this));
     for (const auto id : {Topmost, Hover, DarkText, ShowDue, Reset})
@@ -439,6 +464,8 @@ int Settings::numberValue(Setting setting) const {
     switch (setting) {
     case Setting::Width: return state_.widthPercent;
     case Setting::Rows: return state_.rows;
+    case Setting::TitleFontSize: return state_.titlePercent;
+    case Setting::EntryFontSize: return state_.entryPercent;
     case Setting::FontSize: return state_.fontPercent;
     default: return 0;
     }
@@ -518,19 +545,22 @@ void Settings::layout() {
         move(pages[i], tabsLeft + static_cast<int>(i) * (tabWidth + tabGap), 14, tabWidth, 38);
     move(Close, closeLeft, 15, 34, 34);
     move(EmptyTrash, width - 44 - 114, 93, 114, 30);
+    move(NewTask, width - 44 - 114, 93, 114, 30);
     move(TaskList, 44, 130, width - 88, 434);
     listWidth_ = px(width - 88) - GetSystemMetricsForDpi(SM_CXVSCROLL, dpi_);
     for (auto& heights : heights_) heights.clear();
-    constexpr int row = 124, pitch = 44;
+    constexpr int row = 122, pitch = 36;
     move(FontFamily, 372, row + 7, 264, 320);
-    move(Width, 356, row + pitch + 5, 280, 34);
-    move(FontSize, 356, row + 2 * pitch + 5, 280, 34);
-    move(Rows, 356, row + 3 * pitch + 5, 280, 34);
-    move(ShowDue, 592, row + 4 * pitch + 9, 44, 26);
-    move(DarkText, 592, row + 5 * pitch + 9, 44, 26);
-    move(Topmost, 592, 440 + 9, 44, 26);
-    move(Hover, 592, 440 + pitch + 9, 44, 26);
-    move(Reset, 536, 440 + 2 * pitch + 7, 100, 30);
+    move(Width, 356, row + pitch + 1, 280, 34);
+    move(TitleFontSize, 356, row + 2 * pitch + 1, 280, 34);
+    move(EntryFontSize, 356, row + 3 * pitch + 1, 280, 34);
+    move(FontSize, 356, row + 4 * pitch + 1, 280, 34);
+    move(Rows, 356, row + 5 * pitch + 1, 280, 34);
+    move(ShowDue, 592, row + 6 * pitch + 5, 44, 26);
+    move(DarkText, 592, row + 7 * pitch + 5, 44, 26);
+    move(Topmost, 592, 468 + 5, 44, 26);
+    move(Hover, 592, 468 + pitch + 5, 44, 26);
+    move(Reset, 536, 468 + 2 * pitch + 3, 100, 30);
     SendDlgItemMessageW(hwnd_, FontFamily, CB_SETITEMHEIGHT, -1, px(22));
     SendDlgItemMessageW(hwnd_, FontFamily, CB_SETITEMHEIGHT, 0, px(30));
     if (finished_) DeleteObject(finished_);
@@ -562,6 +592,7 @@ void Settings::show(Page page) {
     if (settings) refreshOptions();
     else refreshList(reset);
     ShowWindow(control(EmptyTrash), page == Page::Trash && !rows_.empty() ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(control(NewTask), page == Page::Tasks ? SW_SHOWNA : SW_HIDE);
     for (const auto id : pages) InvalidateRect(control(id), nullptr, FALSE);
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -866,25 +897,26 @@ void Settings::paint(HDC dc) {
     solid(dc, rect(0, 63, width, 1), border);
     text(dc, heading_, L"案上", rect(inset, 12, 180, 40), ink);
 
-    constexpr int row = 124, pitch = 44;
+    constexpr int row = 122, pitch = 36;
     const auto divider = [&](int y) { solid(dc, rect(44, y, width - 88, 1), border); };
 
     if (page_ == Page::Settings) {
-        round(dc, rect(inset, 84, width - 2 * inset, 304), px(12), paper, border);
-        text(dc, label_, L"外观", rect(44, 96, 200, 24), muted);
-        constexpr std::array<const wchar_t*, 6> visual{
-            L"界面字体", L"面板宽度", L"桌面字号", L"最多显示", L"显示截止日期", L"深色桌面文字"
+        round(dc, rect(inset, 84, width - 2 * inset, 336), px(12), paper, border);
+        text(dc, label_, L"外观", rect(44, 94, 200, 22), muted);
+        constexpr std::array<const wchar_t*, 8> visual{
+            L"界面字体", L"面板宽度", L"标题字号", L"新建字号",
+            L"事项字号", L"最多显示", L"显示截止日期", L"深色桌面文字"
         };
         for (size_t i = 0; i < visual.size(); ++i) {
             const int top = row + static_cast<int>(i) * pitch;
             text(dc, body_, visual[i], rect(44, top, 300, pitch), ink);
             if (i) divider(top);
         }
-        round(dc, rect(inset, 400, width - 2 * inset, 188), px(12), paper, border);
-        text(dc, label_, L"桌面行为", rect(44, 412, 200, 24), muted);
+        round(dc, rect(inset, 432, width - 2 * inset, 156), px(12), paper, border);
+        text(dc, label_, L"桌面行为", rect(44, 442, 200, 22), muted);
         constexpr std::array<const wchar_t*, 3> behavior{L"始终置顶", L"鼠标悬停时显示", L"面板位置"};
         for (size_t i = 0; i < behavior.size(); ++i) {
-            const int top = 440 + static_cast<int>(i) * pitch;
+            const int top = 468 + static_cast<int>(i) * pitch;
             text(dc, body_, behavior[i], rect(44, top, 300, pitch), ink);
             if (i) divider(top);
         }
@@ -946,8 +978,10 @@ void Settings::draw(const DRAWITEMSTRUCT& item) {
         if ((item.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT)) == ODS_FOCUS) DrawFocusRect(dc, &area);
     } else if (id == Close) {
         closeButton(item);
-    } else if (id == Width || id == Rows || id == FontSize) {
+    } else if (id == Width || id == Rows || id == FontSize || id == TitleFontSize || id == EntryFontSize) {
         drawSlider(item);
+    } else if (id == NewTask) {
+        button(item, accent, true, paper);
     } else {
         button(item, id == EmptyTrash ? danger : accent, false, paper);
     }
@@ -958,7 +992,7 @@ bool Settings::command(int id, int code) {
         if (code == BN_CLICKED) show(static_cast<Page>(id - NavTasks));
         return true;
     }
-    if (id == Width || id == Rows || id == FontSize) return true;
+    if (id == Width || id == Rows || id == FontSize || id == TitleFontSize || id == EntryFontSize) return true;
     if (id == FontFamily) {
         if (code != CBN_SELENDOK) return true;
         const auto idx = SendDlgItemMessageW(hwnd_, id, CB_GETCURSEL, 0, 0);
@@ -971,6 +1005,13 @@ bool Settings::command(int id, int code) {
             finished_ = font_.create(px(15), FW_NORMAL, true, CLEARTYPE_QUALITY);
         }
         refreshOptions();
+        return true;
+    }
+    if (id == NewTask) {
+        if (code != BN_CLICKED) return true;
+        if (auto created = showTaskEditor(GetModuleHandleW(nullptr), hwnd_, font_);
+            created && insert_ && insert_(*created))
+            show(page_);
         return true;
     }
     if (code != BN_CLICKED) return false;
@@ -993,6 +1034,224 @@ bool Settings::command(int id, int code) {
     return true;
 }
 
+int dateFromParts(int year, int month, int day) { return year * 10000 + month * 100 + day; }
+
+int daysFromCivil(int year, int month, int day) {
+    year -= month <= 2;
+    const int era = (year >= 0 ? year : year - 399) / 400;
+    const unsigned yoe = static_cast<unsigned>(year - era * 400);
+    const unsigned doy = (153u * static_cast<unsigned>(month + (month > 2 ? -3 : 9)) + 2u) / 5u +
+                         static_cast<unsigned>(day) - 1u;
+    const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    return era * 146097 + static_cast<int>(doe) - 719468;
+}
+
+int mondayIndex(int days) { return ((days % 7) + 10) % 7; }
+
+int daysInMonth(int year, int month) {
+    static constexpr int lengths[]{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (month < 1 || month > 12) return 30;
+    const bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    return month == 2 && leap ? 29 : lengths[month - 1];
+}
+
+// A compact, borderless month picker. It is a dialog (rather than a layered window) so the day
+// numbers keep the same ClearType rendering as the rest of the interface.
+class Calendar final : public Dialog {
+public:
+    Calendar(const Font& font, int value, RECT anchor)
+        : Dialog(font), anchor_(anchor) {
+        SYSTEMTIME now{};
+        GetLocalTime(&now);
+        viewYear_ = now.wYear;
+        viewMonth_ = now.wMonth;
+        if (value >= 10000101 && value <= 99991231) {
+            viewYear_ = value / 10000;
+            viewMonth_ = value / 100 % 100;
+            selectedYear_ = viewYear_;
+            selectedMonth_ = viewMonth_;
+            selectedDay_ = value % 100;
+        }
+        viewMonth_ = std::clamp(viewMonth_, 1, 12);
+    }
+
+    int picked() const { return picked_; }
+
+private:
+    static constexpr int designWidth = 268, designHeight = 332;
+
+    RECT anchor_;
+    int picked_ = 0;
+    int viewYear_ = 0, viewMonth_ = 1;
+    int selectedYear_ = 0, selectedMonth_ = 0, selectedDay_ = 0;
+    int hoverNav_ = 0, hoverAction_ = 0, hoverDay_ = 0;
+    bool closing_ = false;
+
+    bool draggable() const override { return false; }
+    int initialFocus() const override { return 0; }
+    void initialize() override {}
+    bool command(int, int) override { return false; }
+    void draw(const DRAWITEMSTRUCT&) override {}
+
+    int cellWidth() const { return (px(designWidth) - px(28)) / 7; }
+    RECT dayRect(int row, int col) const {
+        const int cell = cellWidth();
+        const int x = px(14) + col * cell;
+        const int y = px(82) + row * px(34);
+        return {x, y, x + cell, y + px(34)};
+    }
+    RECT navRect(int delta) const {
+        const int x = delta < 0 ? px(10) : px(designWidth) - px(40);
+        return {x, px(11), x + px(30), px(41)};
+    }
+    RECT clearRect() const { return rect(14, 292, 64, 32); }
+    RECT todayRect() const { return rect(designWidth - 78, 292, 64, 32); }
+
+    static RECT centered(const RECT& cell, int size) {
+        const int cx = (cell.left + cell.right) / 2, cy = (cell.top + cell.bottom) / 2;
+        return {cx - size / 2, cy - size / 2, cx + (size + 1) / 2, cy + (size + 1) / 2};
+    }
+
+    int dayAt(POINT point) const {
+        const int offset = mondayIndex(daysFromCivil(viewYear_, viewMonth_, 1));
+        const int count = daysInMonth(viewYear_, viewMonth_);
+        for (int row = 0; row < 6; ++row) {
+            for (int col = 0; col < 7; ++col) {
+                RECT cell = dayRect(row, col);
+                if (!PtInRect(&cell, point)) continue;
+                const int day = row * 7 + col - offset + 1;
+                return day >= 1 && day <= count ? day : 0;
+            }
+        }
+        return 0;
+    }
+
+    void shift(int delta) {
+        int month = viewMonth_ + delta, year = viewYear_;
+        while (month < 1) { month += 12; --year; }
+        while (month > 12) { month -= 12; ++year; }
+        viewMonth_ = month;
+        viewYear_ = year;
+        hoverDay_ = 0;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    void dismiss(int result) {
+        closing_ = true;
+        EndDialog(hwnd_, result);
+    }
+
+    void layout() override {
+        const int w = px(designWidth), h = px(designHeight);
+        int x = anchor_.left;
+        int y = anchor_.bottom + px(6);
+        MONITORINFO info{sizeof(info)};
+        if (GetMonitorInfoW(MonitorFromRect(&anchor_, MONITOR_DEFAULTTONEAREST), &info)) {
+            const auto& work = info.rcWork;
+            if (y + h > work.bottom) y = anchor_.top - h - px(6);
+            x = std::clamp<int>(x, work.left, static_cast<int>(std::max(work.left, work.right - w)));
+            y = std::clamp<int>(y, work.top, static_cast<int>(std::max(work.top, work.bottom - h)));
+        }
+        SetWindowPos(hwnd_, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+        SetWindowRgn(hwnd_, CreateRoundRectRgn(0, 0, w + 1, h + 1, px(18), px(18)), TRUE);
+    }
+
+    void paint(HDC dc) override {
+        RECT client{};
+        GetClientRect(hwnd_, &client);
+        solid(dc, client, paper);
+        outline(dc, client, px(16), border);
+
+        // Month heading with the two chevrons.
+        text(dc, body_, std::to_wstring(viewYear_) + L" 年 " + std::to_wstring(viewMonth_) + L" 月",
+             {px(44), 0, client.right - px(44), px(52)}, ink,
+             DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        for (int delta : {-1, 1}) {
+            const RECT nav = navRect(delta);
+            if (hoverNav_ == delta) round(dc, nav, px(8), hover, hover);
+            RECT mark = nav;
+            InflateRect(&mark, -px(5), -px(5));
+            glyph(dc, mark, delta < 0 ? Glyph::ChevronLeft : Glyph::ChevronRight, ink);
+        }
+
+        constexpr const wchar_t* weekdays[]{L"一", L"二", L"三", L"四", L"五", L"六", L"日"};
+        const int cell = cellWidth();
+        for (int col = 0; col < 7; ++col) {
+            RECT label{px(14) + col * cell, px(52), px(14) + (col + 1) * cell, px(82)};
+            text(dc, label_, weekdays[col], label, muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        }
+
+        SYSTEMTIME now{};
+        GetLocalTime(&now);
+        const int offset = mondayIndex(daysFromCivil(viewYear_, viewMonth_, 1));
+        const int count = daysInMonth(viewYear_, viewMonth_);
+        for (int row = 0; row < 6; ++row) {
+            for (int col = 0; col < 7; ++col) {
+                const int day = row * 7 + col - offset + 1;
+                if (day < 1 || day > count) continue;
+                RECT box = dayRect(row, col);
+                const bool selected = selectedDay_ && selectedYear_ == viewYear_ &&
+                                      selectedMonth_ == viewMonth_ && selectedDay_ == day;
+                const bool today = now.wYear == viewYear_ && now.wMonth == viewMonth_ && now.wDay == day;
+                if (selected) round(dc, centered(box, px(30)), px(15), accent, accent);
+                else if (hoverDay_ == day) round(dc, centered(box, px(30)), px(15), hover, hover);
+                else if (today) outline(dc, centered(box, px(30)), px(15), accent);
+                text(dc, body_, std::to_wstring(day), box, selected ? paper : ink,
+                     DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+            }
+        }
+
+        // Footer actions.
+        solid(dc, rect(14, designHeight - 46, designWidth - 28, 1), border);
+        const RECT clear = clearRect(), today = todayRect();
+        if (hoverAction_ == 1) round(dc, clear, px(8), hover, hover);
+        if (hoverAction_ == 2) round(dc, today, px(8), hover, hover);
+        text(dc, body_, L"清除", clear, muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        text(dc, body_, L"今天", today, accent, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    }
+
+    bool mouse(UINT message, WPARAM wParam, LPARAM lParam) override {
+        if (message == WM_ACTIVATE) {
+            if (LOWORD(wParam) == WA_INACTIVE && !closing_) dismiss(IDCANCEL);
+            return true;
+        }
+        if (message == WM_CAPTURECHANGED) return false;
+        const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        if (message == WM_MOUSEMOVE) {
+            int nav = 0, action = 0, day = 0;
+            const RECT previous = navRect(-1), next = navRect(1), clear = clearRect(), today = todayRect();
+            if (PtInRect(&previous, point)) nav = -1;
+            else if (PtInRect(&next, point)) nav = 1;
+            else if (PtInRect(&clear, point)) action = 1;
+            else if (PtInRect(&today, point)) action = 2;
+            else day = dayAt(point);
+            if (nav == hoverNav_ && action == hoverAction_ && day == hoverDay_) return true;
+            hoverNav_ = nav;
+            hoverAction_ = action;
+            hoverDay_ = day;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return true;
+        }
+        if (message != WM_LBUTTONDOWN) return true;
+        const RECT previous = navRect(-1), next = navRect(1), clear = clearRect(), today = todayRect();
+        if (PtInRect(&previous, point)) { shift(-1); return true; }
+        if (PtInRect(&next, point)) { shift(1); return true; }
+        if (PtInRect(&clear, point)) { picked_ = 0; dismiss(IDOK); return true; }
+        if (PtInRect(&today, point)) {
+            SYSTEMTIME now{};
+            GetLocalTime(&now);
+            picked_ = dateFromParts(now.wYear, now.wMonth, now.wDay);
+            dismiss(IDOK);
+            return true;
+        }
+        if (const int day = dayAt(point)) {
+            picked_ = dateFromParts(viewYear_, viewMonth_, day);
+            dismiss(IDOK);
+        }
+        return true;
+    }
+};
+
 class TaskEditor final : public Dialog {
 public:
     explicit TaskEditor(const Font& font) : Dialog(font) {}
@@ -1000,6 +1259,7 @@ public:
 
 private:
     std::wstring value() const;
+    int due_ = 0;
     int initialFocus() const override { return IDC_TASK; }
     void initialize() override;
     void layout() override;
@@ -1011,12 +1271,10 @@ private:
 void TaskEditor::initialize() {
     addControl(Close, L"BUTTON", L"", BS_OWNERDRAW | WS_VISIBLE);
     addControl(IDC_TASK, L"EDIT", L"", WS_VISIBLE | ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL);
-    addControl(DueDate, DATETIMEPICK_CLASSW, L"截止日期", WS_VISIBLE | DTS_SHORTDATEFORMAT | DTS_SHOWNONE);
+    addControl(DueDate, L"BUTTON", L"", WS_VISIBLE | BS_OWNERDRAW);
     addControl(AddTask, L"BUTTON", L"添加", WS_VISIBLE | BS_OWNERDRAW);
     addControl(IDCANCEL, L"BUTTON", L"取消", WS_VISIBLE | BS_OWNERDRAW);
     SendDlgItemMessageW(hwnd_, IDC_TASK, EM_SETLIMITTEXT, 500, 0);
-    SendDlgItemMessageW(hwnd_, DueDate, DTM_SETFORMATW, 0, reinterpret_cast<LPARAM>(L"yyyy-MM-dd"));
-    SendDlgItemMessageW(hwnd_, DueDate, DTM_SETSYSTEMTIME, GDT_NONE, 0);
     EnableWindow(control(AddTask), FALSE);
 }
 
@@ -1024,7 +1282,7 @@ void TaskEditor::layout() {
     fit(500, 320);
     move(Close, 442, 15, 34, 34);
     move(IDC_TASK, 38, 78, 424, 108);
-    move(DueDate, 110, 232, 160, 28);
+    move(DueDate, 110, 230, 170, 32);
     move(IDCANCEL, 300, 272, 84, 34);
     move(AddTask, 392, 272, 84, 34);
 }
@@ -1048,8 +1306,26 @@ void TaskEditor::paint(HDC dc) {
 }
 
 void TaskEditor::draw(const DRAWITEMSTRUCT& item) {
-    if (item.CtlID == Close) closeButton(item);
-    else button(item, ink, item.CtlID == AddTask);
+    if (item.CtlID == Close) {
+        closeButton(item);
+    } else if (item.CtlID == DueDate) {
+        solid(item.hDC, item.rcItem, canvas);
+        round(item.hDC, item.rcItem, px(8), paper, border);
+        RECT mark = item.rcItem;
+        const int middle = (mark.top + mark.bottom) / 2;
+        mark.left += px(12);
+        mark.right = mark.left + px(18);
+        mark.top = middle - px(9);
+        mark.bottom = middle + px(9);
+        glyph(item.hDC, mark, Glyph::Calendar, muted);
+        RECT label = item.rcItem;
+        label.left += px(38);
+        label.right -= px(10);
+        text(item.hDC, body_, due_ ? formatDueDate(due_) : L"选择日期", label,
+             due_ ? ink : muted, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+    } else {
+        button(item, ink, item.CtlID == AddTask);
+    }
 }
 
 std::wstring TaskEditor::value() const {
@@ -1065,6 +1341,20 @@ std::wstring TaskEditor::value() const {
 }
 
 bool TaskEditor::command(int id, int code) {
+    if (id == DueDate) {
+        if (code != BN_CLICKED) return true;
+        RECT anchor{};
+        GetWindowRect(control(DueDate), &anchor);
+        Calendar calendar{font_, due_, anchor};
+        const auto picked = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_CALENDAR), hwnd_,
+                                            Dialog::procedure,
+                                            reinterpret_cast<LPARAM>(static_cast<Dialog*>(&calendar)));
+        if (picked == IDOK) {
+            due_ = calendar.picked();
+            InvalidateRect(control(DueDate), nullptr, TRUE);
+        }
+        return true;
+    }
     if (id == IDC_TASK) {
         if (code == EN_CHANGE) {
             EnableWindow(control(AddTask), !value().empty());
@@ -1079,17 +1369,15 @@ bool TaskEditor::command(int id, int code) {
     if (id != AddTask || code != BN_CLICKED) return false;
     result.text = value();
     if (result.text.empty()) return true;
-    SYSTEMTIME due{};
-    if (SendDlgItemMessageW(hwnd_, DueDate, DTM_GETSYSTEMTIME, 0, reinterpret_cast<LPARAM>(&due)) == GDT_VALID)
-        result.dueDate = due.wYear * 10000 + due.wMonth * 100 + due.wDay;
+    result.dueDate = due_;
     EndDialog(hwnd_, IDOK);
     return true;
 }
 }
 
 void showSettings(HINSTANCE instance, HWND owner, const State& state, const Font& font, UpdateSetting update,
-                  bool openSettingsPage) {
-    Settings settings(state, font, std::move(update), openSettingsPage);
+                  InsertTask insert, bool openSettingsPage) {
+    Settings settings(state, font, std::move(update), std::move(insert), openSettingsPage);
     DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_SETTINGS), owner, Dialog::procedure,
                     reinterpret_cast<LPARAM>(static_cast<Dialog*>(&settings)));
 }

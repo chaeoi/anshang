@@ -53,7 +53,7 @@ private:
     UINT trayRestart_ = 0;
     NOTIFYICONDATAW tray_{};
     HICON trayIcon_ = nullptr;
-    HFONT heading_ = nullptr, body_ = nullptr, completed_ = nullptr, small_ = nullptr;
+    HFONT heading_ = nullptr, body_ = nullptr, completed_ = nullptr, small_ = nullptr, entry_ = nullptr;
     std::unique_ptr<Painter> surface_;
     std::vector<size_t> visibleRows_;
     std::vector<Button> buttons_;
@@ -64,7 +64,10 @@ private:
     int rowPitch_ = 0;
     int panelWidth_ = 0;
     int fontPixels() const { return std::clamp(MulDiv(baseFont, state_.fontPercent, 100), 9, 40); }
-    int listTop() const { return dip(std::max(56, fontPixels() + 34)); }
+    int titlePixels() const { return std::clamp(MulDiv(baseFont + 6, state_.titlePercent, 100), 9, 48); }
+    int entryPixels() const { return std::clamp(MulDiv(baseFont - 3, state_.entryPercent, 100), 9, 40); }
+    int headerHeight() const { return std::max(56, titlePixels() + 32); }
+    int listTop() const { return dip(std::max(headerHeight(), entryPixels() + 30)); }
     int panelHeight_ = 0;
     int modal_ = 0;
     ULONGLONG revealUntil_ = 0;
@@ -73,6 +76,7 @@ private:
     RECT area(int x, int y, int w, int h) const { return {dip(x), dip(y), dip(x + w), dip(y + h)}; }
     bool savePanel(PanelSettings next);
     bool saveError();
+    bool insertTask(Task& task);
     void render();
     void collectVisibleRows(int limit);
     void sizePanel();
@@ -144,12 +148,13 @@ LRESULT CALLBACK App::bridge(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
 
 void App::setDpi(UINT dpi) {
     dpi_ = dpi ? dpi : 96;
-    for (auto handle : {heading_, body_, completed_, small_}) if (handle) DeleteObject(handle);
+    for (auto handle : {heading_, body_, completed_, small_, entry_}) if (handle) DeleteObject(handle);
     const int text = fontPixels();
-    heading_ = font_.create(dip(std::clamp(text + 6, 18, 34)), FW_MEDIUM);
+    heading_ = font_.create(dip(titlePixels()), FW_MEDIUM);
     body_ = font_.create(dip(text));
     completed_ = font_.create(dip(text), FW_NORMAL, true);
     small_ = font_.create(dip(std::clamp(text - 3, 9, 22)));
+    entry_ = font_.create(dip(entryPixels()));
     sizePanel();
 }
 
@@ -201,6 +206,13 @@ bool App::saveError() {
                 title, MB_ICONERROR | MB_OK);
     --modal_;
     return false;
+}
+
+bool App::insertTask(Task& task) {
+    if (!storage_.add(task)) return saveError();
+    state_.tasks.push_back(std::move(task));
+    refreshPanel();
+    return true;
 }
 
 void App::addTray() {
@@ -334,18 +346,21 @@ void App::render() {
     };
 
     constexpr UINT centeredLine = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
-    const RECT heading = area(margin, 13, std::max(69, fontPixels() * 2 + 12), 42);
+    const RECT heading = area(margin, 13, std::max(69, titlePixels() * 2 + 12), headerHeight() - 13);
     button(Action::Move, heading);
     paint.text(heading_, title, heading, centeredLine, colors.text);
 
     const int right = panelWidth_ - dip(margin);
     const int smallSize = std::clamp(fontPixels() - 3, 9, 22);
-    const int labelWidth = panelWidth_ >= dip(150 + smallSize * 4 + 8) ? dip(smallSize * 4 + 8) : 0;
+    const int entrySize = entryPixels();
+    const int labelWidth = panelWidth_ >= dip(150 + entrySize * 4 + 8) ? dip(entrySize * 4 + 8) : 0;
     const RECT add{right - labelWidth - dip(24), dip(17), right, listTop() - dip(7)};
-    button(Action::Add, add);
-    paint.icon(Icon::Plus, {add.left, add.top, add.left + dip(22), add.bottom}, dip(19), colors.text);
-    if (labelWidth)
-        paint.text(small_, L"新建待办", {add.left + dip(24), add.top, right, add.bottom}, centeredLine, colors.text);
+    if (!state_.locked) {
+        button(Action::Add, add);
+        paint.icon(Icon::Plus, {add.left, add.top, add.left + dip(22), add.bottom}, dip(19), colors.text);
+        if (labelWidth)
+            paint.text(entry_, L"新建待办", {add.left + dip(24), add.top, right, add.bottom}, centeredLine, colors.text);
+    }
 
     int top = listTop();
     if (visibleRows_.empty() && !overflow_) {
@@ -405,6 +420,8 @@ bool App::updateSetting(Setting setting, size_t index, const std::wstring& famil
     case Setting::Width: next.widthPercent = static_cast<int>(index); break;
     case Setting::Rows: next.rows = static_cast<int>(index); break;
     case Setting::FontSize: next.fontPercent = static_cast<int>(index); break;
+    case Setting::TitleFontSize: next.titlePercent = static_cast<int>(index); break;
+    case Setting::EntryFontSize: next.entryPercent = static_cast<int>(index); break;
     case Setting::DarkText: next.darkText = !next.darkText; break;
     case Setting::FontFamily: next.fontFamily = family; break;
     case Setting::ResetPosition:
@@ -439,7 +456,8 @@ bool App::updateSetting(Setting setting, size_t index, const std::wstring& famil
     }
     if (!savePanel(std::move(next))) return false;
     if (setting == Setting::FontFamily) font_.setFamily(state_.fontFamily);
-    if (setting == Setting::FontFamily || setting == Setting::FontSize) setDpi(dpi_);
+    if (setting == Setting::FontFamily || setting == Setting::FontSize ||
+        setting == Setting::TitleFontSize || setting == Setting::EntryFontSize) setDpi(dpi_);
     if (setting == Setting::Hover) revealUntil_ = 0;
     if (setting == Setting::Topmost || setting == Setting::Hover) syncOptions();
     else refreshPanel();
@@ -458,6 +476,7 @@ void App::invoke(Button button) {
                      [this](Setting setting, size_t index, const std::wstring& family) {
                          return updateSetting(setting, index, family);
                      },
+                     [this](Task& task) { return insertTask(task); },
                      button.action == Action::Settings);
         --modal_;
         return;
@@ -481,14 +500,7 @@ void App::invoke(Button button) {
         ++modal_;
         auto value = showTaskEditor(instance_, hwnd_, font_);
         --modal_;
-        if (!value) return;
-        auto& task = *value;
-        if (!storage_.add(task)) {
-            saveError();
-            return;
-        }
-        state_.tasks.push_back(std::move(task));
-        refreshPanel();
+        if (value) insertTask(*value);
         return;
     }
     case Action::ToggleTask:
@@ -633,8 +645,8 @@ LRESULT App::dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         KillTimer(hwnd_, hoverTimer);
         if (tray_.cbSize) Shell_NotifyIconW(NIM_DELETE, &tray_);
         if (trayIcon_) DestroyIcon(trayIcon_);
-        for (auto handle : {heading_, body_, completed_, small_}) if (handle) DeleteObject(handle);
-        heading_ = body_ = completed_ = small_ = nullptr;
+        for (auto handle : {heading_, body_, completed_, small_, entry_}) if (handle) DeleteObject(handle);
+        heading_ = body_ = completed_ = small_ = entry_ = nullptr;
         surface_.reset();
         PostQuitMessage(0);
         return 0;
