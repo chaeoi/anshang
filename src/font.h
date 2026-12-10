@@ -10,7 +10,7 @@ public:
     HFONT create(int pixels, int weight = FW_NORMAL, bool strikeout = false,
                  DWORD quality = ANTIALIASED_QUALITY) const;
     const std::wstring& family() const { return family_; }
-    static std::set<std::wstring> installedFamilies();
+    static const std::set<std::wstring>& installedFamilies();
     void setFamily(const std::wstring& family);
 
 private:

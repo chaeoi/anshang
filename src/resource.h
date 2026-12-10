@@ -3,3 +3,4 @@
 #define IDC_TASK 1001
 #define IDD_SETTINGS 103
 #define IDD_CALENDAR 104
+#define IDD_FONTS 105

@@ -9,9 +9,30 @@ BOOL CALLBACK collectFont(const LOGFONTW* font, const TEXTMETRICW*, DWORD type, 
     return TRUE;
 }
 
+// Enumerating every installed family is surprisingly expensive on a cold font cache, so the
+// picker only pays for it when it opens. Startup instead asks GDI whether one face exists.
+bool available(const std::wstring& family) {
+    if (family.empty() || family.size() >= LF_FACESIZE) return false;
+    const HFONT probe = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
+                                    DEFAULT_PITCH | FF_DONTCARE, family.c_str());
+    if (!probe) return false;
+    const HDC dc = GetDC(nullptr);
+    if (!dc) {
+        DeleteObject(probe);
+        return false;
+    }
+    const HGDIOBJ previous = SelectObject(dc, probe);
+    wchar_t face[LF_FACESIZE]{};
+    const int length = GetTextFaceW(dc, static_cast<int>(std::size(face)), face);
+    SelectObject(dc, previous);
+    DeleteObject(probe);
+    ReleaseDC(nullptr, dc);
+    return length > 0 && _wcsicmp(face, family.c_str()) == 0;
+}
 }
 
-std::set<std::wstring> Font::installedFamilies() {
+const std::set<std::wstring>& Font::installedFamilies() {
     static const std::set<std::wstring> families = [] {
         const auto dc = GetDC(nullptr);
         std::set<std::wstring> found;
@@ -31,14 +52,13 @@ Font::Font(const std::wstring& family) {
 }
 
 void Font::setFamily(const std::wstring& family) {
-    const auto installed = installedFamilies();
-    if (installed.count(family)) {
+    if (available(family)) {
         family_ = family;
         return;
     }
     for (const auto* preferred : {L"Microsoft YaHei UI", L"Microsoft YaHei", L"Segoe UI",
                                   L"Noto Sans CJK SC"}) {
-        if (installed.count(preferred)) {
+        if (available(preferred)) {
             family_ = preferred;
             return;
         }

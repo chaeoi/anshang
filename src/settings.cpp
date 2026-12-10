@@ -214,6 +214,7 @@ protected:
     virtual void draw(const DRAWITEMSTRUCT& item) = 0;
     virtual int initialFocus() const = 0;
     virtual bool wheel(WPARAM, LPARAM) { return false; }
+    virtual bool key(WPARAM) { return false; }
     virtual bool mouse(UINT, WPARAM, LPARAM) { return false; }
     virtual bool draggable() const { return true; }
 };
@@ -325,6 +326,8 @@ INT_PTR CALLBACK Dialog::procedure(HWND dialog, UINT message, WPARAM wParam, LPA
         return TRUE;
     case WM_MOUSEWHEEL:
         return self->wheel(wParam, lParam);
+    case WM_KEYDOWN:
+        return self->key(wParam);
     case WM_MOUSEMOVE:
     case WM_LBUTTONDOWN:
     case WM_CAPTURECHANGED:
@@ -446,6 +449,191 @@ void Dialog::closeButton(const DRAWITEMSTRUCT& item) {
     glyph(item.hDC, mark, Glyph::Close, hot ? ink : muted);
 }
 
+// The font list is painted entirely by us. A native combo box slides its dropdown open and
+// clips it to a region mid-animation, which is what made the picker look wrong; a plain
+// dialog has no animation and lets the selection pill match the rest of the interface.
+class FontPicker final : public Dialog {
+public:
+    FontPicker(const Font& font, const std::wstring& current, RECT anchor)
+        : Dialog(font), anchor_(anchor), current_(current) {
+        const auto& installed = Font::installedFamilies();
+        families_.assign(installed.begin(), installed.end());
+        const auto found = std::find(families_.begin(), families_.end(), current_);
+        if (found != families_.end()) {
+            cursor_ = static_cast<int>(found - families_.begin());
+            currentIndex_ = cursor_;
+        }
+    }
+
+    const std::wstring& picked() const { return picked_; }
+
+private:
+    static constexpr int designWidth = 264, rowHeight = 30, padding = 8, maxRows = 10;
+
+    RECT anchor_;
+    std::vector<std::wstring> families_;
+    std::wstring current_, picked_;
+    int cursor_ = 0, currentIndex_ = -1, hover_ = -1, scroll_ = 0;
+    bool closing_ = false;
+
+    bool draggable() const override { return false; }
+    int initialFocus() const override { return 0; }
+    void initialize() override {}
+    bool command(int id, int) override {
+        // Enter can be translated into IDOK by the dialog manager before WM_KEYDOWN arrives.
+        if (id == IDOK) {
+            if (count() > 0) picked_ = families_[cursor_];
+            EndDialog(hwnd_, IDOK);
+        }
+        return true;
+    }
+    void draw(const DRAWITEMSTRUCT&) override {}
+
+    int count() const { return static_cast<int>(families_.size()); }
+    int rows() const { return std::clamp(count(), 1, maxRows); }
+    int designHeight() const { return padding * 2 + rows() * rowHeight; }
+    int maxScroll() const { return std::max(0, count() - maxRows); }
+    bool scrollable() const { return count() > maxRows; }
+
+    RECT rowRect(int index) const {
+        const int top = px(padding) + (index - scroll_) * px(rowHeight);
+        return {px(padding), top, px(designWidth) - px(padding), top + px(rowHeight)};
+    }
+
+    int indexAt(POINT point) const {
+        if (point.x < px(padding) - px(2) || point.x >= px(designWidth) - px(1)) return -1;
+        if (point.y < px(padding)) return -1;
+        const int row = (point.y - px(padding)) / std::max(1, px(rowHeight));
+        if (row >= rows()) return -1;
+        const int index = scroll_ + row;
+        return index < count() ? index : -1;
+    }
+
+    void ensureVisible() {
+        if (cursor_ < scroll_) scroll_ = cursor_;
+        if (cursor_ >= scroll_ + maxRows) scroll_ = cursor_ - maxRows + 1;
+        scroll_ = std::clamp(scroll_, 0, maxScroll());
+    }
+
+    void moveCursor(int index) {
+        if (count() <= 0) return;
+        cursor_ = std::clamp(index, 0, count() - 1);
+        ensureVisible();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    void dismiss(int result) {
+        closing_ = true;
+        EndDialog(hwnd_, result);
+    }
+
+    void layout() override {
+        const int w = px(designWidth), h = px(designHeight());
+        int x = anchor_.left, y = anchor_.bottom + px(4);
+        MONITORINFO info{sizeof(info)};
+        if (GetMonitorInfoW(MonitorFromRect(&anchor_, MONITOR_DEFAULTTONEAREST), &info)) {
+            const auto& work = info.rcWork;
+            if (y + h > work.bottom) y = anchor_.top - h - px(4);
+            x = std::clamp<int>(x, work.left, static_cast<int>(std::max(work.left, work.right - w)));
+            y = std::clamp<int>(y, work.top, static_cast<int>(std::max(work.top, work.bottom - h)));
+        }
+        if (maxScroll() > 0) scroll_ = std::clamp(cursor_ - maxRows / 2, 0, maxScroll());
+        SetWindowPos(hwnd_, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+        roundWindow(hwnd_, px(12));
+    }
+
+    void paint(HDC dc) override {
+        RECT client{};
+        GetClientRect(hwnd_, &client);
+        solid(dc, client, paper);
+        const int last = std::min(count(), scroll_ + rows());
+        for (int i = scroll_; i < last; ++i) {
+            RECT row = rowRect(i);
+            RECT pill = row;
+            InflateRect(&pill, -px(2), -px(2));
+            if (i == cursor_) round(dc, pill, px(7), selected, selected);
+            else if (i == hover_) round(dc, pill, px(7), RGB(242, 246, 249), RGB(242, 246, 249));
+            RECT label = row;
+            label.left += px(10);
+            label.right -= px(scrollable() ? 18 : 10);
+            text(dc, body_, families_[i], label, i == currentIndex_ ? accent : ink,
+                 DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        }
+        if (count() <= 0)
+            text(dc, body_, L"没有可用字体", client, muted, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+
+        if (scrollable()) {
+            const int top = px(padding) + px(4), bottom = px(padding) + px(rowHeight) * rows() - px(4);
+            const int x = px(designWidth) - px(8);
+            const RECT track{x, top, x + px(3), bottom};
+            round(dc, track, px(2), RGB(233, 237, 240), RGB(233, 237, 240));
+            const int travel = track.bottom - track.top;
+            const int thumb = std::max(px(24), MulDiv(travel, rows(), std::max(1, count())));
+            const int offset = maxScroll() > 0 ? MulDiv(travel - thumb, scroll_, maxScroll()) : 0;
+            RECT grip{track.left - px(1), track.top + offset, track.left + px(4), track.top + offset + thumb};
+            round(dc, grip, px(3), RGB(193, 203, 211), RGB(193, 203, 211));
+        }
+    }
+
+    bool wheel(WPARAM wParam, LPARAM) override {
+        if (maxScroll() <= 0) return true;
+        const int step = GET_WHEEL_DELTA_WPARAM(wParam) > 0 ? -3 : 3;
+        const int next = std::clamp(scroll_ + step, 0, maxScroll());
+        if (next != scroll_) {
+            scroll_ = next;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return true;
+    }
+
+    bool key(WPARAM wParam) override {
+        switch (wParam) {
+        case VK_UP: moveCursor(cursor_ - 1); return true;
+        case VK_DOWN: moveCursor(cursor_ + 1); return true;
+        case VK_PRIOR: moveCursor(cursor_ - maxRows); return true;
+        case VK_NEXT: moveCursor(cursor_ + maxRows); return true;
+        case VK_HOME: moveCursor(0); return true;
+        case VK_END: moveCursor(count() - 1); return true;
+        case VK_RETURN:
+            if (count() > 0) {
+                picked_ = families_[cursor_];
+                dismiss(IDOK);
+            }
+            return true;
+        case VK_ESCAPE:
+            dismiss(IDCANCEL);
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    bool mouse(UINT message, WPARAM wParam, LPARAM lParam) override {
+        if (message == WM_ACTIVATE) {
+            if (LOWORD(wParam) == WA_INACTIVE && !closing_) dismiss(IDCANCEL);
+            return true;
+        }
+        if (message == WM_CAPTURECHANGED) return false;
+        const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        if (message == WM_MOUSEMOVE) {
+            const int hot = indexAt(point);
+            if (hot != hover_) {
+                hover_ = hot;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return true;
+        }
+        if (message != WM_LBUTTONDOWN) return true;
+        const int index = indexAt(point);
+        if (index >= 0) {
+            cursor_ = index;
+            picked_ = families_[index];
+            dismiss(IDOK);
+        }
+        return true;
+    }
+};
+
 class Settings final : public Dialog {
 public:
     Settings(const State& state, const Font& font, UpdateSetting update, InsertTask insert, bool openSettingsPage)
@@ -503,7 +691,6 @@ private:
     void slideTo(HWND window, int x);
     void stepSlider(HWND window, int direction);
     static LRESULT CALLBACK listProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR data);
-    static LRESULT CALLBACK comboProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR data);
     static LRESULT CALLBACK sliderProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR data);
 };
 
@@ -518,11 +705,7 @@ void Settings::initialize() {
     for (const auto id : {Topmost, Hover, DarkText, ShowDue, Reset})
         addControl(id, L"BUTTON", L"", BS_OWNERDRAW);
     SetWindowTextW(control(Reset), L"重置位置");
-    addControl(FontFamily, L"COMBOBOX", L"", CBS_DROPDOWNLIST | CBS_HASSTRINGS |
-                          CBS_OWNERDRAWFIXED | WS_VSCROLL);
-    SetWindowSubclass(control(FontFamily), comboProc, 1, reinterpret_cast<DWORD_PTR>(this));
-    for (const auto& family : Font::installedFamilies())
-        SendDlgItemMessageW(hwnd_, FontFamily, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(family.c_str()));
+    addControl(FontFamily, L"BUTTON", L"", BS_OWNERDRAW);
     for (const auto& number : numbers) {
         addControl(number.control, L"BUTTON", L"", BS_OWNERDRAW);
         SetWindowSubclass(control(number.control), sliderProc, 1, reinterpret_cast<DWORD_PTR>(this));
@@ -630,7 +813,7 @@ void Settings::layout() {
     listWidth_ = px(width - 88);
     for (auto& heights : heights_) heights.clear();
     constexpr int row = 122, pitch = 36;
-    move(FontFamily, 372, row + 7, 264, 320);
+    move(FontFamily, 372, row + 4, 264, 28);
     move(Width, 356, row + pitch + 1, 280, 34);
     move(TitleFontSize, 356, row + 2 * pitch + 1, 280, 34);
     move(EntryFontSize, 356, row + 3 * pitch + 1, 280, 34);
@@ -641,8 +824,6 @@ void Settings::layout() {
     move(Topmost, 592, 468 + 5, 44, 26);
     move(Hover, 592, 468 + pitch + 5, 44, 26);
     move(Reset, 536, 468 + 2 * pitch + 3, 100, 30);
-    SendDlgItemMessageW(hwnd_, FontFamily, CB_SETITEMHEIGHT, -1, px(22));
-    SendDlgItemMessageW(hwnd_, FontFamily, CB_SETITEMHEIGHT, 0, px(30));
     if (finished_) DeleteObject(finished_);
     finished_ = font_.create(px(15), FW_NORMAL, true, CLEARTYPE_QUALITY);
     show(page_);
@@ -650,9 +831,6 @@ void Settings::layout() {
 
 void Settings::refreshOptions() {
     for (const auto& number : numbers) InvalidateRect(control(number.control), nullptr, FALSE);
-    const auto current = SendDlgItemMessageW(hwnd_, FontFamily, CB_FINDSTRINGEXACT, -1,
-                                             reinterpret_cast<LPARAM>(font_.family().c_str()));
-    SendDlgItemMessageW(hwnd_, FontFamily, CB_SETCURSEL, current, 0);
     InvalidateRect(control(FontFamily), nullptr, FALSE);
     SetWindowTextW(control(Topmost), state_.topmost ? L"关闭始终置顶" : L"开启始终置顶");
     SetWindowTextW(control(Hover), state_.hover ? L"关闭悬停显示" : L"开启悬停显示");
@@ -1008,28 +1186,6 @@ LRESULT CALLBACK Settings::listProc(HWND window, UINT message, WPARAM wParam, LP
     }
 }
 
-LRESULT CALLBACK Settings::comboProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
-                                    UINT_PTR, DWORD_PTR data) {
-    auto& self = *reinterpret_cast<Settings*>(data);
-    if (message != WM_PAINT) return DefSubclassProc(window, message, wParam, lParam);
-    PAINTSTRUCT paint{};
-    const auto dc = BeginPaint(window, &paint);
-    RECT client{};
-    GetClientRect(window, &client);
-    solid(dc, client, paper);
-    round(dc, client, self.px(9), paper, GetFocus() == window ? accent : border);
-    wchar_t value[LF_FACESIZE]{};
-    const auto choice = SendMessageW(window, CB_GETCURSEL, 0, 0);
-    if (choice >= 0) SendMessageW(window, CB_GETLBTEXT, choice, reinterpret_cast<LPARAM>(value));
-    const auto edge = client.right - self.px(28);
-    text(dc, self.body_, value, {self.px(10), 0, edge - self.px(4), client.bottom}, ink,
-         DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-    const int mid = client.bottom / 2;
-    glyph(dc, {edge, mid - self.px(8), edge + self.px(19), mid + self.px(8)}, Glyph::Chevron, muted);
-    EndPaint(window, &paint);
-    return 0;
-}
-
 LRESULT CALLBACK Settings::sliderProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
                                      UINT_PTR, DWORD_PTR data) {
     auto& self = *reinterpret_cast<Settings*>(data);
@@ -1108,22 +1264,7 @@ void Settings::draw(const DRAWITEMSTRUCT& item) {
     const auto area = item.rcItem;
     const auto dc = item.hDC;
     const auto id = item.CtlID;
-    if (item.CtlType == ODT_COMBOBOX) {
-        if (item.itemID == static_cast<UINT>(-1)) return;
-        const bool active = (item.itemState & ODS_SELECTED) != 0;
-        solid(dc, area, paper);
-        if (active) {
-            RECT pill = area;
-            InflateRect(&pill, -px(4), -px(2));
-            round(dc, pill, px(6), selected, selected);
-        }
-        wchar_t value[LF_FACESIZE]{};
-        SendMessageW(item.hwndItem, CB_GETLBTEXT, item.itemID, reinterpret_cast<LPARAM>(value));
-        auto box = area;
-        box.left += px(8);
-        box.right -= px(6);
-        text(dc, body_, value, box, ink, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-    } else if (id >= NavTasks && id <= NavSettings) {
+    if (id >= NavTasks && id <= NavSettings) {
         const auto index = id - NavTasks;
         const bool active = static_cast<size_t>(page_) == index;
         const bool pressed = (item.itemState & ODS_SELECTED) != 0;
@@ -1140,6 +1281,16 @@ void Settings::draw(const DRAWITEMSTRUCT& item) {
             InflateRect(&focus, -px(4), -px(4));
             outline(dc, focus, px(8), accent);
         }
+    } else if (id == FontFamily) {
+        const bool pressed = (item.itemState & ODS_SELECTED) != 0;
+        solid(dc, area, paper);
+        round(dc, area, px(9), pressed ? hover : paper,
+              GetFocus() == item.hwndItem ? accent : border);
+        text(dc, body_, font_.family(), {area.left + px(10), area.top, area.right - px(30), area.bottom},
+             ink, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        const int middle = (area.top + area.bottom) / 2;
+        const int edge = area.right - px(26);
+        glyph(dc, {edge, middle - px(8), edge + px(19), middle + px(8)}, Glyph::Chevron, muted);
     } else if (id == Topmost || id == Hover || id == DarkText || id == ShowDue) {
         const bool on = id == Topmost ? state_.topmost : id == Hover ? state_.hover :
                         id == DarkText ? state_.darkText : state_.showDue;
@@ -1161,9 +1312,9 @@ void Settings::draw(const DRAWITEMSTRUCT& item) {
     } else if (id == Width || id == Rows || id == FontSize || id == TitleFontSize || id == EntryFontSize) {
         drawSlider(item);
     } else if (id == NewTask) {
-        button(item, accent, true);
+        button(item, accent, true, paper);
     } else {
-        button(item, id == EmptyTrash ? danger : accent);
+        button(item, id == EmptyTrash ? danger : accent, false, paper);
     }
 }
 
@@ -1174,20 +1325,20 @@ bool Settings::command(int id, int code) {
     }
     if (id == Width || id == Rows || id == FontSize || id == TitleFontSize || id == EntryFontSize) return true;
     if (id == FontFamily) {
-        if (code == CBN_DROPDOWN) {
-            COMBOBOXINFO info{sizeof(info)};
-            if (GetComboBoxInfo(control(FontFamily), &info) && info.hwndList)
-                clipRound(info.hwndList, px(9));
-            return true;
-        }
-        if (code != CBN_SELENDOK) return true;
-        const auto idx = SendDlgItemMessageW(hwnd_, id, CB_GETCURSEL, 0, 0);
-        wchar_t family[LF_FACESIZE]{};
-        if (idx >= 0 && SendDlgItemMessageW(hwnd_, id, CB_GETLBTEXT, idx, reinterpret_cast<LPARAM>(family)) >= 0 &&
-            font_.family() != family && update_(Setting::FontFamily, 0, family)) {
+        if (code != BN_CLICKED) return true;
+        const auto previous = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+        RECT anchor{};
+        GetWindowRect(control(FontFamily), &anchor);
+        FontPicker picker(font_, font_.family(), anchor);
+        const auto picked = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_FONTS), hwnd_,
+                                            Dialog::procedure,
+                                            reinterpret_cast<LPARAM>(static_cast<Dialog*>(&picker)));
+        SetCursor(previous);
+        if (picked == IDOK && picker.picked() != font_.family() &&
+            update_(Setting::FontFamily, 0, picker.picked())) {
             setFonts();
             for (auto& heights : heights_) heights.clear();
-            DeleteObject(finished_);
+            if (finished_) DeleteObject(finished_);
             finished_ = font_.create(px(15), FW_NORMAL, true, CLEARTYPE_QUALITY);
         }
         refreshOptions();
@@ -1346,7 +1497,6 @@ private:
         RECT client{};
         GetClientRect(hwnd_, &client);
         solid(dc, client, paper);
-        outline(dc, client, px(16), border);
 
         // Month heading with the two chevrons.
         text(dc, body_, std::to_wstring(viewYear_) + L" 年 " + std::to_wstring(viewMonth_) + L" 月",
