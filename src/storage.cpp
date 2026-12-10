@@ -229,6 +229,8 @@ DWORD Storage::lock() {
 bool Storage::load(State& state) {
     if (sqlite3_open16(data_.c_str(), &db_) != SQLITE_OK || sqlite3_busy_timeout(db_, 2500) != SQLITE_OK ||
         !execute(db_, "PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF")) return false;
+    // Best effort: faster commits on local disks; falls back quietly on network shares.
+    execute(db_, "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL");
 
     const int version = databaseNumber(db_, "PRAGMA user_version");
     const int owner = databaseNumber(db_, "PRAGMA application_id");

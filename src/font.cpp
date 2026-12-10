@@ -12,14 +12,17 @@ BOOL CALLBACK collectFont(const LOGFONTW* font, const TEXTMETRICW*, DWORD type, 
 }
 
 std::set<std::wstring> Font::installedFamilies() {
-    const auto dc = GetDC(nullptr);
-    std::set<std::wstring> families;
-    if (dc) {
-        LOGFONTW filter{};
-        filter.lfCharSet = DEFAULT_CHARSET;
-        EnumFontFamiliesExW(dc, &filter, collectFont, reinterpret_cast<LPARAM>(&families), 0);
-        ReleaseDC(nullptr, dc);
-    }
+    static const std::set<std::wstring> families = [] {
+        const auto dc = GetDC(nullptr);
+        std::set<std::wstring> found;
+        if (dc) {
+            LOGFONTW filter{};
+            filter.lfCharSet = DEFAULT_CHARSET;
+            EnumFontFamiliesExW(dc, &filter, collectFont, reinterpret_cast<LPARAM>(&found), 0);
+            ReleaseDC(nullptr, dc);
+        }
+        return found;
+    }();
     return families;
 }
 
