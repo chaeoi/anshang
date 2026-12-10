@@ -2,11 +2,13 @@
 #include "resource.h"
 
 #include <commctrl.h>
+#include <process.h>
 #include <windowsx.h>
 #include <objidl.h>
 #include <gdiplus.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cwctype>
 #include <string_view>
@@ -179,6 +181,33 @@ void text(HDC dc, HFONT font, std::wstring_view value, RECT rect, COLORREF color
     SelectObject(dc, old);
 }
 
+// Font enumeration walks the whole installed-font database and can take seconds on a cold system
+// (or when a font provider is slow). It therefore runs on a worker thread once per process; the
+// picker shows a loading state and polls for the result instead of freezing the UI.
+struct FontCatalog {
+    std::atomic<bool> ready{false};
+    std::vector<std::wstring> families;
+};
+
+FontCatalog& fontCatalog() {
+    static FontCatalog catalog;
+    static std::atomic<bool> started{false};
+    bool expected = false;
+    if (started.compare_exchange_strong(expected, true)) {
+        const auto worker = [](void* data) -> unsigned {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            auto& target = *static_cast<FontCatalog*>(data);
+            target.families = Font::enumerateFamilies();
+            target.ready.store(true, std::memory_order_release);
+            return 0;
+        };
+        const auto handle = _beginthreadex(nullptr, 0, worker, &catalog, 0, nullptr);
+        if (handle) CloseHandle(reinterpret_cast<HANDLE>(handle));
+        else started.store(false);
+    }
+    return catalog;
+}
+
 class Dialog {
 public:
     explicit Dialog(const Font& font) : font_(font) {}
@@ -215,6 +244,7 @@ protected:
     virtual int initialFocus() const = 0;
     virtual bool wheel(WPARAM, LPARAM) { return false; }
     virtual bool key(WPARAM) { return false; }
+    virtual bool timer(WPARAM) { return false; }
     virtual bool mouse(UINT, WPARAM, LPARAM) { return false; }
     virtual bool draggable() const { return true; }
 };
@@ -328,6 +358,8 @@ INT_PTR CALLBACK Dialog::procedure(HWND dialog, UINT message, WPARAM wParam, LPA
         return self->wheel(wParam, lParam);
     case WM_KEYDOWN:
         return self->key(wParam);
+    case WM_TIMER:
+        return self->timer(wParam);
     case WM_MOUSEMOVE:
     case WM_LBUTTONDOWN:
     case WM_CAPTURECHANGED:
@@ -455,14 +487,8 @@ void Dialog::closeButton(const DRAWITEMSTRUCT& item) {
 class FontPicker final : public Dialog {
 public:
     FontPicker(const Font& font, const std::wstring& current, RECT anchor)
-        : Dialog(font), anchor_(anchor), current_(current) {
-        const auto& installed = Font::installedFamilies();
-        families_.assign(installed.begin(), installed.end());
-        const auto found = std::find(families_.begin(), families_.end(), current_);
-        if (found != families_.end()) {
-            cursor_ = static_cast<int>(found - families_.begin());
-            currentIndex_ = cursor_;
-        }
+        : Dialog(font), anchor_(anchor), catalog_(&fontCatalog()), current_(current) {
+        adopt();  // Zero cost when the catalog is already warm.
     }
 
     const std::wstring& picked() const { return picked_; }
@@ -471,14 +497,46 @@ private:
     static constexpr int designWidth = 264, rowHeight = 30, padding = 8, maxRows = 10;
 
     RECT anchor_;
+    FontCatalog* catalog_;
     std::vector<std::wstring> families_;
     std::wstring current_, picked_;
-    int cursor_ = 0, currentIndex_ = -1, hover_ = -1, scroll_ = 0;
-    bool closing_ = false;
+    int cursor_ = 0, currentIndex_ = -1, hover_ = -1, scroll_ = 0, tick_ = 0;
+    bool loading_ = false, closing_ = false;
 
     bool draggable() const override { return false; }
     int initialFocus() const override { return 0; }
-    void initialize() override {}
+
+    // Take the worker's result if it is ready. Never touches the UI from the worker thread.
+    bool adopt() {
+        if (!catalog_->ready.load(std::memory_order_acquire)) return false;
+        families_ = catalog_->families;
+        const auto found = std::find(families_.begin(), families_.end(), current_);
+        if (found != families_.end()) {
+            cursor_ = static_cast<int>(found - families_.begin());
+            currentIndex_ = cursor_;
+        }
+        loading_ = false;
+        return true;
+    }
+
+    void initialize() override {
+        if (!families_.empty()) return;
+        loading_ = true;
+        SetTimer(hwnd_, 1, 50, nullptr);
+    }
+
+    bool timer(WPARAM id) override {
+        if (id != 1 || !loading_) return true;
+        if (adopt()) {
+            KillTimer(hwnd_, 1);
+            layout();  // The list height depends on the family count.
+        } else {
+            ++tick_;
+        }
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return true;
+    }
+
     bool command(int id, int) override {
         // Enter can be translated into IDOK by the dialog manager before WM_KEYDOWN arrives.
         if (id == IDOK) {
@@ -490,7 +548,7 @@ private:
     void draw(const DRAWITEMSTRUCT&) override {}
 
     int count() const { return static_cast<int>(families_.size()); }
-    int rows() const { return std::clamp(count(), 1, maxRows); }
+    int rows() const { return count() > 0 ? std::min(count(), maxRows) : (loading_ ? 4 : 1); }
     int designHeight() const { return padding * 2 + rows() * rowHeight; }
     int maxScroll() const { return std::max(0, count() - maxRows); }
     bool scrollable() const { return count() > maxRows; }
@@ -559,8 +617,17 @@ private:
             text(dc, body_, families_[i], label, i == currentIndex_ ? accent : ink,
                  DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         }
-        if (count() <= 0)
-            text(dc, body_, L"没有可用字体", client, muted, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        if (count() <= 0) {
+            if (loading_) {
+                // Animated ellipsis so a slow font provider never looks like a freeze.
+                const std::wstring dots(static_cast<size_t>(tick_ % 4), L'.');
+                text(dc, body_, L"正在读取字体" + dots, client, muted,
+                     DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+            } else {
+                text(dc, body_, L"没有可用字体", client, muted,
+                     DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+            }
+        }
 
         if (scrollable()) {
             const int top = px(padding) + px(4), bottom = px(padding) + px(rowHeight) * rows() - px(4);
@@ -721,6 +788,7 @@ void Settings::initialize() {
     tip.uId = reinterpret_cast<UINT_PTR>(list);
     tip.lpszText = const_cast<LPWSTR>(L"");
     SendMessageW(tip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tip));
+    fontCatalog();  // Warm the font list in the background so the picker usually opens instantly.
 }
 
 int Settings::numberValue(Setting setting) const {
@@ -1326,14 +1394,12 @@ bool Settings::command(int id, int code) {
     if (id == Width || id == Rows || id == FontSize || id == TitleFontSize || id == EntryFontSize) return true;
     if (id == FontFamily) {
         if (code != BN_CLICKED) return true;
-        const auto previous = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
         RECT anchor{};
         GetWindowRect(control(FontFamily), &anchor);
         FontPicker picker(font_, font_.family(), anchor);
         const auto picked = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_FONTS), hwnd_,
                                             Dialog::procedure,
                                             reinterpret_cast<LPARAM>(static_cast<Dialog*>(&picker)));
-        SetCursor(previous);
         if (picked == IDOK && picker.picked() != font_.family() &&
             update_(Setting::FontFamily, 0, picker.picked())) {
             setFonts();

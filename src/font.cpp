@@ -1,5 +1,7 @@
 #include "font.h"
 
+#include <set>
+
 namespace {
 BOOL CALLBACK collectFont(const LOGFONTW* font, const TEXTMETRICW*, DWORD type, LPARAM data) {
     if (font->lfFaceName[0] && font->lfFaceName[0] != L'@' && !(type & RASTER_FONTTYPE)) {
@@ -9,8 +11,8 @@ BOOL CALLBACK collectFont(const LOGFONTW* font, const TEXTMETRICW*, DWORD type, 
     return TRUE;
 }
 
-// Enumerating every installed family is surprisingly expensive on a cold font cache, so the
-// picker only pays for it when it opens. Startup instead asks GDI whether one face exists.
+// Enumerating every installed family is surprisingly expensive on a cold font cache. Startup only
+// probes the few candidate faces below with GDI; the picker runs the enumeration on a worker thread.
 bool available(const std::wstring& family) {
     if (family.empty() || family.size() >= LF_FACESIZE) return false;
     const HFONT probe = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
@@ -32,19 +34,16 @@ bool available(const std::wstring& family) {
 }
 }
 
-const std::set<std::wstring>& Font::installedFamilies() {
-    static const std::set<std::wstring> families = [] {
-        const auto dc = GetDC(nullptr);
-        std::set<std::wstring> found;
-        if (dc) {
-            LOGFONTW filter{};
-            filter.lfCharSet = DEFAULT_CHARSET;
-            EnumFontFamiliesExW(dc, &filter, collectFont, reinterpret_cast<LPARAM>(&found), 0);
-            ReleaseDC(nullptr, dc);
-        }
-        return found;
-    }();
-    return families;
+std::vector<std::wstring> Font::enumerateFamilies() {
+    std::set<std::wstring> found;
+    const auto dc = GetDC(nullptr);
+    if (dc) {
+        LOGFONTW filter{};
+        filter.lfCharSet = DEFAULT_CHARSET;
+        EnumFontFamiliesExW(dc, &filter, collectFont, reinterpret_cast<LPARAM>(&found), 0);
+        ReleaseDC(nullptr, dc);
+    }
+    return {found.begin(), found.end()};
 }
 
 Font::Font(const std::wstring& family) {

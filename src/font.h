@@ -1,8 +1,8 @@
 #pragma once
 
 #include <windows.h>
-#include <set>
 #include <string>
+#include <vector>
 
 class Font {
 public:
@@ -10,7 +10,8 @@ public:
     HFONT create(int pixels, int weight = FW_NORMAL, bool strikeout = false,
                  DWORD quality = ANTIALIASED_QUALITY) const;
     const std::wstring& family() const { return family_; }
-    static const std::set<std::wstring>& installedFamilies();
+    // Slow on a cold font cache, so callers run it off the UI thread.
+    static std::vector<std::wstring> enumerateFamilies();
     void setFamily(const std::wstring& family);
 
 private:
