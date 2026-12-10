@@ -58,6 +58,7 @@ private:
     std::vector<size_t> visibleRows_;
     std::vector<Button> buttons_;
     std::optional<Button> pressed_;
+    std::optional<Button> hover_;
     POINT dragOffset_{};
     bool dragging_ = false;
     bool overflow_ = false;
@@ -246,6 +247,7 @@ void App::syncLock() {
     if (state_.locked) {
         dragging_ = false;
         pressed_.reset();
+        hover_.reset();
         if (GetCapture() == hwnd_) ReleaseCapture();
         if (GetFocus() == hwnd_) SetFocus(nullptr);
     }
@@ -283,6 +285,7 @@ void App::pollHover() {
     if (PtInRect(&bounds, point)) {
         if (!visible && (state_.topmost || isDesktop(point))) ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
     } else if (visible) {
+        hover_.reset();
         ShowWindow(hwnd_, SW_HIDE);
     }
 }
@@ -339,6 +342,15 @@ void App::render() {
     const Palette colors = state_.darkText
         ? Palette{RGB(35, 37, 34), RGB(85, 82, 76), RGB(112, 74, 30)}
         : Palette{RGB(245, 241, 233), RGB(206, 203, 195), RGB(241, 216, 173)};
+    // The panel stays fully transparent; only interactive spaces get a soft, rounded tint.
+    const COLORREF tint = state_.darkText ? RGB(18, 20, 18) : RGB(255, 255, 255);
+    const int hoverAlpha = state_.darkText ? 20 : 26;
+    const int pressAlpha = state_.darkText ? 38 : 54;
+    const auto lit = [&](Action action, size_t index) -> int {
+        if (matches(pressed_, Button{action, {}, index})) return pressAlpha;
+        if (matches(hover_, Button{action, {}, index})) return hoverAlpha;
+        return 0;
+    };
     const auto button = [&](Action action, RECT hit, size_t index = 0) {
         if (state_.locked) return;
         buttons_.push_back({action, hit, index});
@@ -348,6 +360,11 @@ void App::render() {
     constexpr UINT centeredLine = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
     const RECT heading = area(margin, 13, std::max(69, titlePixels() * 2 + 12), headerHeight() - 13);
     button(Action::Move, heading);
+    if (const int alpha = lit(Action::Move, 0)) {
+        RECT plate = heading;
+        InflateRect(&plate, dip(8), dip(5));
+        paint.plate(plate, dip(11), tint, alpha);
+    }
     paint.text(heading_, title, heading, centeredLine, colors.text);
 
     const int right = panelWidth_ - dip(margin);
@@ -357,6 +374,11 @@ void App::render() {
     const RECT add{right - labelWidth - dip(24), dip(17), right, listTop() - dip(7)};
     if (!state_.locked) {
         button(Action::Add, add);
+        if (const int alpha = lit(Action::Add, 0)) {
+            RECT plate = add;
+            InflateRect(&plate, dip(9), dip(4));
+            paint.plate(plate, dip(13), tint, alpha);
+        }
         paint.icon(Icon::Plus, {add.left, add.top, add.left + dip(22), add.bottom}, dip(19), colors.text);
         if (labelWidth)
             paint.text(entry_, L"新建待办", {add.left + dip(24), add.top, right, add.bottom}, centeredLine, colors.text);
@@ -370,8 +392,15 @@ void App::render() {
     for (const auto index : visibleRows_) {
         const auto& task = state_.tasks[index];
         const bool done = task.stage == Stage::Done;
+        // The whole row toggles, so the rounded hover surface matches the clickable space.
+        const RECT rowArea{dip(16), top, right, top + rowPitch_};
+        button(Action::ToggleTask, rowArea, index);
+        if (const int alpha = lit(Action::ToggleTask, index)) {
+            RECT plate = rowArea;
+            InflateRect(&plate, -dip(2), -dip(1));
+            paint.plate(plate, dip(10), tint, alpha);
+        }
         const RECT square{dip(22), top, dip(48), top + rowPitch_};
-        button(Action::ToggleTask, square, index);
         paint.icon(done ? Icon::Checked : Icon::Square, square, std::min(dip(19), rowPitch_), done ? colors.accent : colors.quiet);
         int textEnd = right;
         if (state_.showDue && task.dueDate) {
@@ -597,6 +626,7 @@ LRESULT App::dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
             dragOffset_ = at;
             dragging_ = true;
         }
+        render();
         return 0;
     }
     case WM_MOUSEMOVE: {
@@ -605,9 +635,23 @@ LRESULT App::dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
             GetCursorPos(&at);
             SetWindowPos(hwnd_, nullptr, at.x - dragOffset_.x, at.y - dragOffset_.y, 0, 0,
                          SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE);
+            return 0;
+        }
+        TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd_, 0};
+        TrackMouseEvent(&track);
+        const auto target = buttonAt({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+        if (!matches(hover_, target)) {
+            hover_ = target;
+            render();
         }
         return 0;
     }
+    case WM_MOUSELEAVE:
+        if (hover_) {
+            hover_.reset();
+            render();
+        }
+        return 0;
     case WM_LBUTTONUP: {
         const bool moved = dragging_;
         const auto clicked = pressed_;
@@ -617,6 +661,7 @@ LRESULT App::dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         if (GetCapture() == hwnd_) ReleaseCapture();
         if (moved) savePosition();
         else if (clicked && matches(clicked, released)) invoke(*clicked);
+        render();
         return 0;
     }
     case WM_CAPTURECHANGED:
@@ -624,7 +669,10 @@ LRESULT App::dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
             dragging_ = false;
             savePosition();
         }
-        pressed_.reset();
+        if (pressed_) {
+            pressed_.reset();
+            render();
+        }
         return 0;
     case WM_SETCURSOR:
         if (LOWORD(lParam) == HTCLIENT) {

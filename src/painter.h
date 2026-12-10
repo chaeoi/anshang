@@ -19,6 +19,8 @@ public:
     void clear();
     void text(HFONT font, std::wstring_view value, RECT area, UINT format, COLORREF color);
     void icon(Icon icon, RECT area, int size, COLORREF color);
+    // A translucent, anti-aliased rounded surface. Drawn before present(), so text and glyphs layer on top.
+    void plate(RECT area, int radius, COLORREF color, int alpha);
     void hitArea(RECT area);
     void present(HWND window);
 
