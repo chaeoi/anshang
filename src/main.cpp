@@ -76,11 +76,11 @@ private:
     int dip(int value) const { return MulDiv(value, dpi_, 96); }
     RECT area(int x, int y, int w, int h) const { return {dip(x), dip(y), dip(x + w), dip(y + h)}; }
     bool savePanel(PanelSettings next);
-    bool saveError();
-    bool insertTask(Task& task);
+    bool saveError(HWND owner = nullptr);
+    bool insertTask(Task& task, HWND editor);
     void render();
     void collectVisibleRows(int limit);
-    void sizePanel();
+    void sizePanel(HMONITOR monitor = nullptr);
     void invoke(Button button);
     bool updateSetting(Setting setting, size_t index, const std::wstring& family);
     void refreshPanel();
@@ -93,7 +93,7 @@ private:
     void pollHover();
     void place(int x, int y);
     bool savePosition();
-    void setDpi(UINT dpi);
+    void setDpi(UINT dpi, HMONITOR monitor = nullptr);
     std::optional<Button> buttonAt(POINT pt) const;
     LRESULT dispatch(UINT message, WPARAM wParam, LPARAM lParam);
 };
@@ -147,7 +147,7 @@ LRESULT CALLBACK App::bridge(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
     return app ? app->dispatch(message, wParam, lParam) : DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
-void App::setDpi(UINT dpi) {
+void App::setDpi(UINT dpi, HMONITOR monitor) {
     dpi_ = dpi ? dpi : 96;
     for (auto handle : {heading_, body_, completed_, small_, entry_}) if (handle) DeleteObject(handle);
     const int text = fontPixels();
@@ -156,7 +156,7 @@ void App::setDpi(UINT dpi) {
     completed_ = font_.create(dip(text), FW_NORMAL, true);
     small_ = font_.create(dip(std::clamp(text - 3, 9, 22)));
     entry_ = font_.create(dip(entryPixels()));
-    sizePanel();
+    sizePanel(monitor);
 }
 
 void App::place(int x, int y) {
@@ -168,9 +168,9 @@ void App::place(int x, int y) {
     const HMONITOR monitor = MonitorFromPoint(target, MONITOR_DEFAULTTONEAREST);
     MONITORINFO info{sizeof(info)};
     if (!GetMonitorInfoW(monitor, &info)) return;
+    sizePanel(monitor);
     const auto& work = info.rcWork;
-    const bool outside = !PtInRect(&work, target);
-    if (initial || outside) {
+    if (initial) {
         x = work.right - (panelWidth_ + dip(28));
         y = work.top + dip(44);
     }
@@ -201,16 +201,17 @@ bool App::savePanel(PanelSettings next) {
     return true;
 }
 
-bool App::saveError() {
+bool App::saveError(HWND owner) {
     ++modal_;
-    MessageBoxW(hwnd_, L"无法保存 data\\anshang.db。请检查软件目录的写入权限和磁盘空间后再试。",
+    MessageBoxW(owner ? owner : hwnd_,
+                L"无法保存 data\\anshang.db。请稍后重试，或检查软件目录的写入权限和磁盘空间。",
                 title, MB_ICONERROR | MB_OK);
     --modal_;
     return false;
 }
 
-bool App::insertTask(Task& task) {
-    if (!storage_.add(task)) return saveError();
+bool App::insertTask(Task& task, HWND editor) {
+    if (!storage_.add(task)) return saveError(editor);
     state_.tasks.push_back(std::move(task));
     refreshPanel();
     return true;
@@ -309,8 +310,8 @@ void App::collectVisibleRows(int limit) {
     }
 }
 
-void App::sizePanel() {
-    const auto monitor = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+void App::sizePanel(HMONITOR monitor) {
+    if (!monitor) monitor = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
     MONITORINFO limits{sizeof(limits)};
     int maxHeight = dip(1120);
     panelWidth_ = dip(std::clamp(MulDiv(baseWidth, state_.widthPercent, 100), 160, 1200));
@@ -318,14 +319,16 @@ void App::sizePanel() {
         maxHeight = limits.rcWork.bottom - limits.rcWork.top;
         panelWidth_ = std::min<int>(panelWidth_, limits.rcWork.right - limits.rcWork.left);
     }
-    const int padding = listTop() + dip(8);
+    const int padding = std::min(listTop() + dip(8), std::max(0, maxHeight - 1));
     const int pitch = dip(std::clamp(fontPixels() + 8, 18, 48));
     const int available = std::max(1, maxHeight - padding);
-    rowPitch_ = std::max(1, std::min(pitch, available / 2));
-    const int slots = std::max(1, std::min(state_.rows, available / rowPitch_));
-    collectVisibleRows(slots);
-    if (slots == 1) overflow_ = false;
-    else if (overflow_ && static_cast<int>(visibleRows_.size()) == slots) visibleRows_.pop_back();
+    rowPitch_ = std::clamp(pitch, 1, available);
+    const int capacity = available / rowPitch_;
+    collectVisibleRows(std::min(state_.rows, capacity));
+    if (overflow_ && static_cast<int>(visibleRows_.size()) == capacity) {
+        if (capacity > 1) visibleRows_.pop_back();
+        else overflow_ = false;
+    }
     const int shown = std::max(1, static_cast<int>(visibleRows_.size()) + (overflow_ ? 1 : 0));
     panelHeight_ = padding + shown * rowPitch_;
 }
@@ -453,12 +456,14 @@ bool App::updateSetting(Setting setting, size_t index, const std::wstring& famil
     case Setting::EntryFontSize: next.entryPercent = static_cast<int>(index); break;
     case Setting::DarkText: next.darkText = !next.darkText; break;
     case Setting::FontFamily: next.fontFamily = family; break;
-    case Setting::ResetPosition:
+    case Setting::ResetPosition: {
         if (state_.locked) return false;
         place(CW_USEDEFAULT, CW_USEDEFAULT);
-        if (!savePosition()) return false;
-        showBriefly();
-        return true;
+        const bool saved = savePosition();
+        render();
+        if (saved) showBriefly();
+        return saved;
+    }
     case Setting::ToggleTask:
     case Setting::Trash:
     case Setting::Restore: {
@@ -505,7 +510,7 @@ void App::invoke(Button button) {
                      [this](Setting setting, size_t index, const std::wstring& family) {
                          return updateSetting(setting, index, family);
                      },
-                     [this](Task& task) { return insertTask(task); },
+                     [this](Task& task, HWND editor) { return insertTask(task, editor); },
                      button.action == Action::Settings);
         --modal_;
         return;
@@ -527,9 +532,9 @@ void App::invoke(Button button) {
     case Action::Add: {
         SetForegroundWindow(hwnd_);
         ++modal_;
-        auto value = showTaskEditor(instance_, hwnd_, font_);
+        showTaskEditor(instance_, hwnd_, font_,
+                       [this](Task& task, HWND editor) { return insertTask(task, editor); });
         --modal_;
-        if (value) insertTask(*value);
         return;
     }
     case Action::ToggleTask:
@@ -585,7 +590,7 @@ LRESULT App::dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
     case WM_DPICHANGED: {
         const auto& rect = *reinterpret_cast<RECT*>(lParam);
-        setDpi(HIWORD(wParam));
+        setDpi(HIWORD(wParam), MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST));
         SetWindowPos(hwnd_, nullptr, rect.left, rect.top, panelWidth_, panelHeight_,
                      SWP_NOZORDER | SWP_NOACTIVATE);
         if (dragging_) {
@@ -599,7 +604,6 @@ LRESULT App::dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_DISPLAYCHANGE: {
         RECT rect{};
         GetWindowRect(hwnd_, &rect);
-        sizePanel();
         place(rect.left, rect.top);
         render();
         return 0;

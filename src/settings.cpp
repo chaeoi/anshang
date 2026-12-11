@@ -2,7 +2,6 @@
 #include "resource.h"
 
 #include <commctrl.h>
-#include <process.h>
 #include <windowsx.h>
 #include <objidl.h>
 #include <gdiplus.h>
@@ -11,7 +10,11 @@
 #include <atomic>
 #include <cmath>
 #include <cwctype>
+#include <memory>
+#include <optional>
 #include <string_view>
+#include <system_error>
+#include <thread>
 #include <unordered_map>
 
 namespace {
@@ -190,22 +193,20 @@ struct FontCatalog {
 };
 
 FontCatalog& fontCatalog() {
-    static FontCatalog catalog;
-    static std::atomic<bool> started{false};
-    bool expected = false;
-    if (started.compare_exchange_strong(expected, true)) {
-        const auto worker = [](void* data) -> unsigned {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            auto& target = *static_cast<FontCatalog*>(data);
-            target.families = Font::enumerateFamilies();
-            target.ready.store(true, std::memory_order_release);
-            return 0;
-        };
-        const auto handle = _beginthreadex(nullptr, 0, worker, &catalog, 0, nullptr);
-        if (handle) CloseHandle(reinterpret_cast<HANDLE>(handle));
-        else started.store(false);
-    }
-    return catalog;
+    static const auto catalog = [] {
+        auto result = std::make_shared<FontCatalog>();
+        try {
+            std::thread([result] {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                result->families = Font::enumerateFamilies();
+                result->ready.store(true, std::memory_order_release);
+            }).detach();
+        } catch (const std::system_error&) {
+            result->ready.store(true, std::memory_order_release);
+        }
+        return result;
+    }();
+    return *catalog;
 }
 
 class Dialog {
@@ -218,6 +219,7 @@ public:
     static INT_PTR CALLBACK procedure(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam);
 
 protected:
+    static constexpr int bodySize = 14;
     const Font& font_;
     HWND hwnd_ = nullptr;
     UINT dpi_ = 96;
@@ -231,6 +233,7 @@ protected:
     void move(int id, int x, int y, int w, int h);
     void setFonts();
     void fit(int w, int h);
+    bool updateScale(UINT dpi, HMONITOR monitor);
     void button(const DRAWITEMSTRUCT& item, COLORREF color, bool primary = false,
                 COLORREF backdrop = canvas);
     void closeButton(const DRAWITEMSTRUCT& item);
@@ -247,6 +250,7 @@ protected:
     virtual bool timer(WPARAM) { return false; }
     virtual bool mouse(UINT, WPARAM, LPARAM) { return false; }
     virtual bool draggable() const { return true; }
+    virtual SIZE designSize() const { return {}; }
 };
 
 void Dialog::addControl(int id, const wchar_t* type, const wchar_t* label, DWORD style, DWORD extended) {
@@ -263,7 +267,7 @@ void Dialog::setFonts() {
     for (auto handle : {heading_, label_, caption_}) if (handle) DeleteObject(handle);
     heading_ = font_.create(px(24), FW_MEDIUM, false, CLEARTYPE_QUALITY);
     label_ = font_.create(px(13), FW_MEDIUM, false, CLEARTYPE_QUALITY);
-    body_ = font_.create(px(14), FW_NORMAL, false, CLEARTYPE_QUALITY);
+    body_ = font_.create(px(bodySize), FW_NORMAL, false, CLEARTYPE_QUALITY);
     caption_ = font_.create(px(12), FW_NORMAL, false, CLEARTYPE_QUALITY);
     EnumChildWindows(hwnd_, [](HWND child, LPARAM handle) -> BOOL {
         SendMessageW(child, WM_SETFONT, static_cast<WPARAM>(handle), FALSE);
@@ -290,6 +294,20 @@ void Dialog::fit(int w, int h) {
         y = std::clamp(y, static_cast<int>(work.top), static_cast<int>(std::max(work.top, work.bottom - hpx)));
     }
     SetWindowPos(hwnd_, nullptr, x, y, wpx, hpx, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+bool Dialog::updateScale(UINT dpi, HMONITOR monitor) {
+    const UINT previous = dpi_;
+    dpi_ = dpi ? dpi : 96;
+    const SIZE size = designSize();
+    MONITORINFO info{sizeof(info)};
+    if (size.cx > 0 && size.cy > 0 && GetMonitorInfoW(monitor, &info)) {
+        const auto& work = info.rcWork;
+        const LONG scale = std::min((work.right - work.left) * 96 / size.cx,
+                                    (work.bottom - work.top) * 96 / size.cy);
+        dpi_ = std::min(dpi_, static_cast<UINT>(std::max(1L, scale)));
+    }
+    return previous != dpi_;
 }
 
 COLORREF Dialog::surface(const DRAWITEMSTRUCT& item, RECT area) const {
@@ -331,8 +349,7 @@ INT_PTR CALLBACK Dialog::procedure(HWND dialog, UINT message, WPARAM wParam, LPA
         auto* self = reinterpret_cast<Dialog*>(lParam);
         SetWindowLongPtrW(dialog, DWLP_USER, lParam);
         self->hwnd_ = dialog;
-        const auto dpi = GetDpiForWindow(dialog);
-        self->dpi_ = dpi ? dpi : 96;
+        self->updateScale(GetDpiForWindow(dialog), MonitorFromWindow(dialog, MONITOR_DEFAULTTONEAREST));
         self->initialize();
         self->setFonts();
         self->layout();
@@ -361,7 +378,9 @@ INT_PTR CALLBACK Dialog::procedure(HWND dialog, UINT message, WPARAM wParam, LPA
     case WM_TIMER:
         return self->timer(wParam);
     case WM_MOUSEMOVE:
+    case WM_MOUSELEAVE:
     case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP:
     case WM_CAPTURECHANGED:
         if (self->mouse(message, wParam, lParam)) return TRUE;
         return FALSE;
@@ -369,10 +388,12 @@ INT_PTR CALLBACK Dialog::procedure(HWND dialog, UINT message, WPARAM wParam, LPA
         self->mouse(message, wParam, lParam);
         return FALSE;
     case WM_NCHITTEST: {
-        if (!self->draggable()) return HTCLIENT;
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         ScreenToClient(dialog, &point);
-        return point.y >= 0 && point.y < static_cast<int>(self->px(64)) ? HTCAPTION : HTCLIENT;
+        const auto hit = self->draggable() && point.y >= 0 && point.y < self->px(64) ?
+                         HTCAPTION : HTCLIENT;
+        SetWindowLongPtrW(dialog, DWLP_MSGRESULT, hit);
+        return TRUE;
     }
     case WM_NCLBUTTONDBLCLK:
         return TRUE;
@@ -394,8 +415,8 @@ INT_PTR CALLBACK Dialog::procedure(HWND dialog, UINT message, WPARAM wParam, LPA
         EndDialog(dialog, IDCANCEL);
         return TRUE;
     case WM_DPICHANGED: {
-        self->dpi_ = HIWORD(wParam);
         const auto& suggested = *reinterpret_cast<const RECT*>(lParam);
+        self->updateScale(HIWORD(wParam), MonitorFromRect(&suggested, MONITOR_DEFAULTTONEAREST));
         SetWindowPos(dialog, nullptr, suggested.left, suggested.top, 0, 0,
                      SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         self->setFonts();
@@ -403,6 +424,14 @@ INT_PTR CALLBACK Dialog::procedure(HWND dialog, UINT message, WPARAM wParam, LPA
         roundWindow(dialog, self->px(16));
         return TRUE;
     }
+    case WM_EXITSIZEMOVE:
+    case WM_DISPLAYCHANGE:
+        if (self->updateScale(GetDpiForWindow(dialog), MonitorFromWindow(dialog, MONITOR_DEFAULTTONEAREST))) {
+            self->setFonts();
+            self->layout();
+            roundWindow(dialog, self->px(16));
+        }
+        return FALSE;
     default:
         return FALSE;
     }
@@ -487,9 +516,7 @@ void Dialog::closeButton(const DRAWITEMSTRUCT& item) {
 class FontPicker final : public Dialog {
 public:
     FontPicker(const Font& font, const std::wstring& current, RECT anchor)
-        : Dialog(font), anchor_(anchor), catalog_(&fontCatalog()), current_(current) {
-        adopt();  // Zero cost when the catalog is already warm.
-    }
+        : Dialog(font), anchor_(anchor), catalog_(fontCatalog()), current_(current) {}
 
     const std::wstring& picked() const { return picked_; }
 
@@ -497,20 +524,25 @@ private:
     static constexpr int designWidth = 264, rowHeight = 30, padding = 8, maxRows = 10;
 
     RECT anchor_;
-    FontCatalog* catalog_;
+    const FontCatalog& catalog_;
     std::vector<std::wstring> families_;
     std::wstring current_, picked_;
-    int cursor_ = 0, currentIndex_ = -1, hover_ = -1, scroll_ = 0, tick_ = 0;
+    int cursor_ = 0, currentIndex_ = -1, hover_ = -1, scroll_ = 0, tick_ = 0, wheel_ = 0;
+    int dragOffset_ = 0;
+    bool dragging_ = false;
     bool loading_ = false, closing_ = false;
 
     bool draggable() const override { return false; }
     int initialFocus() const override { return 0; }
+    SIZE designSize() const override { return {designWidth, padding * 2 + maxRows * rowHeight}; }
 
     // Take the worker's result if it is ready. Never touches the UI from the worker thread.
     bool adopt() {
-        if (!catalog_->ready.load(std::memory_order_acquire)) return false;
-        families_ = catalog_->families;
-        const auto found = std::find(families_.begin(), families_.end(), current_);
+        if (!catalog_.ready.load(std::memory_order_acquire)) return false;
+        families_ = catalog_.families;
+        const auto found = std::find_if(families_.begin(), families_.end(), [&](const auto& family) {
+            return _wcsicmp(family.c_str(), current_.c_str()) == 0;
+        });
         if (found != families_.end()) {
             cursor_ = static_cast<int>(found - families_.begin());
             currentIndex_ = cursor_;
@@ -520,9 +552,7 @@ private:
     }
 
     void initialize() override {
-        if (!families_.empty()) return;
-        loading_ = true;
-        SetTimer(hwnd_, 1, 50, nullptr);
+        loading_ = !adopt() && SetTimer(hwnd_, 1, 50, nullptr) != 0;
     }
 
     bool timer(WPARAM id) override {
@@ -539,9 +569,9 @@ private:
 
     bool command(int id, int) override {
         // Enter can be translated into IDOK by the dialog manager before WM_KEYDOWN arrives.
-        if (id == IDOK) {
-            if (count() > 0) picked_ = families_[cursor_];
-            EndDialog(hwnd_, IDOK);
+        if (id == IDOK && count() > 0) {
+            picked_ = families_[cursor_];
+            dismiss(IDOK);
         }
         return true;
     }
@@ -553,14 +583,37 @@ private:
     int maxScroll() const { return std::max(0, count() - maxRows); }
     bool scrollable() const { return count() > maxRows; }
 
+    RECT trackRect() const {
+        const int x = px(designWidth) - px(8);
+        const int top = px(padding) + px(4);
+        const int bottom = px(padding) + px(rowHeight) * rows() - px(4);
+        return {x, top, x + px(3), bottom};
+    }
+
+    RECT thumbRect(const RECT& track) const {
+        const int height = track.bottom - track.top;
+        const int thumb = std::max(px(24), MulDiv(height, rows(), count()));
+        const int top = track.top + MulDiv(height - thumb, scroll_, maxScroll());
+        return {track.left - px(1), top, track.right + px(1), top + thumb};
+    }
+
+    void scrollTo(int position) {
+        const int next = std::clamp(position, 0, maxScroll());
+        if (next == scroll_) return;
+        scroll_ = next;
+        hover_ = -1;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
     RECT rowRect(int index) const {
         const int top = px(padding) + (index - scroll_) * px(rowHeight);
-        return {px(padding), top, px(designWidth) - px(padding), top + px(rowHeight)};
+        const int right = px(designWidth) - px(scrollable() ? 14 : padding);
+        return {px(padding), top, right, top + px(rowHeight)};
     }
 
     int indexAt(POINT point) const {
-        if (point.x < px(padding) - px(2) || point.x >= px(designWidth) - px(1)) return -1;
-        if (point.y < px(padding)) return -1;
+        const RECT first = rowRect(scroll_);
+        if (point.x < first.left || point.x >= first.right || point.y < first.top) return -1;
         const int row = (point.y - px(padding)) / std::max(1, px(rowHeight));
         if (row >= rows()) return -1;
         const int index = scroll_ + row;
@@ -613,7 +666,7 @@ private:
             else if (i == hover_) round(dc, pill, px(7), RGB(242, 246, 249), RGB(242, 246, 249));
             RECT label = row;
             label.left += px(10);
-            label.right -= px(scrollable() ? 18 : 10);
+            label.right -= px(8);
             text(dc, body_, families_[i], label, i == currentIndex_ ? accent : ink,
                  DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         }
@@ -630,26 +683,17 @@ private:
         }
 
         if (scrollable()) {
-            const int top = px(padding) + px(4), bottom = px(padding) + px(rowHeight) * rows() - px(4);
-            const int x = px(designWidth) - px(8);
-            const RECT track{x, top, x + px(3), bottom};
+            const RECT track = trackRect();
             round(dc, track, px(2), RGB(233, 237, 240), RGB(233, 237, 240));
-            const int travel = track.bottom - track.top;
-            const int thumb = std::max(px(24), MulDiv(travel, rows(), std::max(1, count())));
-            const int offset = maxScroll() > 0 ? MulDiv(travel - thumb, scroll_, maxScroll()) : 0;
-            RECT grip{track.left - px(1), track.top + offset, track.left + px(4), track.top + offset + thumb};
-            round(dc, grip, px(3), RGB(193, 203, 211), RGB(193, 203, 211));
+            const auto shade = dragging_ ? RGB(150, 163, 172) : RGB(193, 203, 211);
+            round(dc, thumbRect(track), px(3), shade, shade);
         }
     }
 
     bool wheel(WPARAM wParam, LPARAM) override {
-        if (maxScroll() <= 0) return true;
-        const int step = GET_WHEEL_DELTA_WPARAM(wParam) > 0 ? -3 : 3;
-        const int next = std::clamp(scroll_ + step, 0, maxScroll());
-        if (next != scroll_) {
-            scroll_ = next;
-            InvalidateRect(hwnd_, nullptr, FALSE);
-        }
+        wheel_ += GET_WHEEL_DELTA_WPARAM(wParam);
+        scrollTo(scroll_ - 3 * (wheel_ / WHEEL_DELTA));
+        wheel_ %= WHEEL_DELTA;
         return true;
     }
 
@@ -680,9 +724,25 @@ private:
             if (LOWORD(wParam) == WA_INACTIVE && !closing_) dismiss(IDCANCEL);
             return true;
         }
-        if (message == WM_CAPTURECHANGED) return false;
+        if (message == WM_CAPTURECHANGED) {
+            dragging_ = false;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return true;
+        }
+        if (message == WM_LBUTTONUP && dragging_) {
+            ReleaseCapture();
+            return true;
+        }
         const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         if (message == WM_MOUSEMOVE) {
+            if (dragging_) {
+                const RECT track = trackRect(), thumb = thumbRect(track);
+                const int travel = (track.bottom - track.top) - (thumb.bottom - thumb.top);
+                if (travel > 0) scrollTo(MulDiv(point.y - dragOffset_ - track.top, maxScroll(), travel));
+                return true;
+            }
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd_, 0};
+            TrackMouseEvent(&track);
             const int hot = indexAt(point);
             if (hot != hover_) {
                 hover_ = hot;
@@ -690,7 +750,24 @@ private:
             }
             return true;
         }
+        if (message == WM_MOUSELEAVE) {
+            hover_ = -1;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return true;
+        }
         if (message != WM_LBUTTONDOWN) return true;
+        if (scrollable() && point.x >= px(designWidth) - px(14)) {
+            const RECT track = trackRect(), thumb = thumbRect(track);
+            if (point.y >= thumb.top && point.y < thumb.bottom) {
+                dragging_ = true;
+                dragOffset_ = point.y - thumb.top;
+                SetCapture(hwnd_);
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            } else {
+                scrollTo(scroll_ + (point.y < thumb.top ? -rows() : rows()));
+            }
+            return true;
+        }
         const int index = indexAt(point);
         if (index >= 0) {
             cursor_ = index;
@@ -730,6 +807,7 @@ private:
     HWND tip_ = nullptr;
 
     int initialFocus() const override { return page_ == Page::Settings ? NavSettings : NavTasks; }
+    SIZE designSize() const override { return {width, height}; }
     void initialize() override;
     void layout() override;
     void paint(HDC dc) override;
@@ -893,7 +971,7 @@ void Settings::layout() {
     move(Hover, 592, 468 + pitch + 5, 44, 26);
     move(Reset, 536, 468 + 2 * pitch + 3, 100, 30);
     if (finished_) DeleteObject(finished_);
-    finished_ = font_.create(px(15), FW_NORMAL, true, CLEARTYPE_QUALITY);
+    finished_ = font_.create(px(bodySize), FW_NORMAL, true, CLEARTYPE_QUALITY);
     show(page_);
 }
 
@@ -1046,6 +1124,9 @@ RECT Settings::iconArea(const Row& row, Setting action) const {
 }
 
 std::optional<Settings::Hit> Settings::hitAt(POINT at) const {
+    RECT client{};
+    GetClientRect(control(TaskList), &client);
+    if (!PtInRect(&client, at)) return std::nullopt;
     const int y = at.y + scroll_;
     const auto found = std::lower_bound(rows_.begin(), rows_.end(), y,
                                         [](const Row& row, int pos) { return row.top + row.height <= pos; });
@@ -1060,8 +1141,8 @@ std::optional<Settings::Hit> Settings::hitAt(POINT at) const {
     }
     const auto trashIcon = iconArea(*found, Setting::Trash);
     if (PtInRect(&trashIcon, at)) return Hit{index, Setting::Trash};
-    // The whole row toggles completion, so give every visible row a comfortable target.
-    return Hit{index, Setting::ToggleTask};
+    const auto row = hitRect(*found, Setting::ToggleTask);
+    return PtInRect(&row, at) ? std::optional<Hit>{Hit{index, Setting::ToggleTask}} : std::nullopt;
 }
 
 void Settings::changeHover(std::optional<Hit> hit) {
@@ -1258,6 +1339,8 @@ LRESULT CALLBACK Settings::sliderProc(HWND window, UINT message, WPARAM wParam, 
                                      UINT_PTR, DWORD_PTR data) {
     auto& self = *reinterpret_cast<Settings*>(data);
     switch (message) {
+    case WM_GETDLGCODE:
+        return DefSubclassProc(window, message, wParam, lParam) | DLGC_WANTARROWS;
     case WM_LBUTTONDOWN:
         SetFocus(window);
         SetCapture(window);
@@ -1405,15 +1488,14 @@ bool Settings::command(int id, int code) {
             setFonts();
             for (auto& heights : heights_) heights.clear();
             if (finished_) DeleteObject(finished_);
-            finished_ = font_.create(px(15), FW_NORMAL, true, CLEARTYPE_QUALITY);
+            finished_ = font_.create(px(bodySize), FW_NORMAL, true, CLEARTYPE_QUALITY);
         }
         refreshOptions();
         return true;
     }
     if (id == NewTask) {
         if (code != BN_CLICKED) return true;
-        if (auto created = showTaskEditor(GetModuleHandleW(nullptr), hwnd_, font_);
-            created && insert_ && insert_(*created))
+        if (showTaskEditor(GetModuleHandleW(nullptr), hwnd_, font_, insert_))
             show(page_);
         return true;
     }
@@ -1492,6 +1574,7 @@ private:
 
     bool draggable() const override { return false; }
     int initialFocus() const override { return 0; }
+    SIZE designSize() const override { return {designWidth, designHeight}; }
     void initialize() override {}
     bool command(int, int) override { return false; }
     void draw(const DRAWITEMSTRUCT&) override {}
@@ -1656,13 +1739,15 @@ private:
 
 class TaskEditor final : public Dialog {
 public:
-    explicit TaskEditor(const Font& font) : Dialog(font) {}
-    Task result{Stage::Todo, {}};
+    TaskEditor(const Font& font, const InsertTask& insert) : Dialog(font), insert_(insert) {}
 
 private:
+    static constexpr int designWidth = 500, designHeight = 320;
+    const InsertTask& insert_;
     std::wstring value() const;
     int due_ = 0;
     int initialFocus() const override { return IDC_TASK; }
+    SIZE designSize() const override { return {designWidth, designHeight}; }
     void initialize() override;
     void layout() override;
     void paint(HDC dc) override;
@@ -1681,7 +1766,7 @@ void TaskEditor::initialize() {
 }
 
 void TaskEditor::layout() {
-    fit(500, 320);
+    fit(designWidth, designHeight);
     move(Close, 442, 15, 34, 34);
     move(IDC_TASK, 38, 78, 424, 108);
     move(DueDate, 110, 230, 170, 32);
@@ -1765,10 +1850,9 @@ bool TaskEditor::command(int id, int code) {
         return true;
     }
     if (id != AddTask || code != BN_CLICKED) return false;
-    result.text = value();
-    if (result.text.empty()) return true;
-    result.dueDate = due_;
-    EndDialog(hwnd_, IDOK);
+    Task task{Stage::Todo, value()};
+    task.dueDate = due_;
+    if (!task.text.empty() && insert_(task, hwnd_)) EndDialog(hwnd_, IDOK);
     return true;
 }
 }
@@ -1780,12 +1864,10 @@ void showSettings(HINSTANCE instance, HWND owner, const State& state, const Font
                     reinterpret_cast<LPARAM>(static_cast<Dialog*>(&settings)));
 }
 
-std::optional<Task> showTaskEditor(HINSTANCE instance, HWND owner, const Font& font) {
-    TaskEditor editor(font);
-    const auto result = DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_ADD), owner, Dialog::procedure,
-                                        reinterpret_cast<LPARAM>(static_cast<Dialog*>(&editor)));
-    if (result != IDOK) return std::nullopt;
-    return std::move(editor.result);
+bool showTaskEditor(HINSTANCE instance, HWND owner, const Font& font, const InsertTask& insert) {
+    TaskEditor editor(font, insert);
+    return DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_ADD), owner, Dialog::procedure,
+                           reinterpret_cast<LPARAM>(static_cast<Dialog*>(&editor))) == IDOK;
 }
 
 std::wstring formatDueDate(int date) {
