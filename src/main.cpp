@@ -62,6 +62,7 @@ private:
     POINT dragOffset_{};
     bool dragging_ = false;
     bool overflow_ = false;
+    bool repaintPending_ = false;
     int rowPitch_ = 0;
     int panelWidth_ = 0;
     int fontPixels() const { return std::clamp(MulDiv(baseFont, state_.fontPercent, 100), 9, 40); }
@@ -79,6 +80,7 @@ private:
     bool saveError(HWND owner = nullptr);
     bool insertTask(Task& task, HWND editor);
     void render();
+    void requestRepaint();
     void collectVisibleRows(int limit);
     void sizePanel(HMONITOR monitor = nullptr);
     void invoke(Button button);
@@ -284,7 +286,10 @@ void App::pollHover() {
     if (!GetCursorPos(&point)) return;
     const bool visible = IsWindowVisible(hwnd_);
     if (PtInRect(&bounds, point)) {
-        if (!visible && (state_.topmost || isDesktop(point))) ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+        if (!visible && (state_.topmost || isDesktop(point))) {
+            render();
+            ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+        }
     } else if (visible) {
         hover_.reset();
         ShowWindow(hwnd_, SW_HIDE);
@@ -333,7 +338,13 @@ void App::sizePanel(HMONITOR monitor) {
     panelHeight_ = padding + shown * rowPitch_;
 }
 
+void App::requestRepaint() {
+    if (repaintPending_) return;
+    repaintPending_ = InvalidateRect(hwnd_, nullptr, FALSE) != FALSE;
+}
+
 void App::render() {
+    repaintPending_ = false;
     if (!body_) return;
     if (!surface_ || !surface_->fits(panelWidth_, panelHeight_)) {
         surface_ = std::make_unique<Painter>(panelWidth_, panelHeight_);
@@ -588,6 +599,13 @@ LRESULT App::dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
             (message >= WM_KEYFIRST && message <= WM_KEYLAST) || message == WM_CONTEXTMENU) return 0;
     }
     switch (message) {
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        BeginPaint(hwnd_, &paint);
+        EndPaint(hwnd_, &paint);
+        if (repaintPending_) render();
+        return 0;
+    }
     case WM_DPICHANGED: {
         const auto& rect = *reinterpret_cast<RECT*>(lParam);
         setDpi(HIWORD(wParam), MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST));
@@ -646,14 +664,14 @@ LRESULT App::dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         const auto target = buttonAt({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
         if (!matches(hover_, target)) {
             hover_ = target;
-            render();
+            requestRepaint();
         }
         return 0;
     }
     case WM_MOUSELEAVE:
         if (hover_) {
             hover_.reset();
-            render();
+            requestRepaint();
         }
         return 0;
     case WM_LBUTTONUP: {
@@ -663,9 +681,13 @@ LRESULT App::dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         dragging_ = false;
         pressed_.reset();
         if (GetCapture() == hwnd_) ReleaseCapture();
-        if (moved) savePosition();
-        else if (clicked && matches(clicked, released)) invoke(*clicked);
-        render();
+        if (moved) {
+            savePosition();
+            render();
+        } else if (clicked) {
+            requestRepaint();
+            if (matches(clicked, released)) invoke(*clicked);
+        }
         return 0;
     }
     case WM_CAPTURECHANGED:

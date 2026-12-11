@@ -41,6 +41,67 @@ void solid(HDC dc, RECT rect, COLORREF color) {
     DeleteObject(brush);
 }
 
+class PaintBuffer {
+public:
+    PaintBuffer() = default;
+    PaintBuffer(const PaintBuffer&) = delete;
+    PaintBuffer& operator=(const PaintBuffer&) = delete;
+    ~PaintBuffer() {
+        if (bitmap_) {
+            SelectObject(dc_, original_);
+            DeleteObject(bitmap_);
+        }
+        if (dc_) DeleteDC(dc_);
+    }
+
+    template<class Draw>
+    void paint(HDC target, const RECT& dirty, Draw draw) {
+        if (!target || IsRectEmpty(&dirty)) return;
+        if (!ensureSize(target, dirty.right, dirty.bottom)) {
+            draw(target);
+            return;
+        }
+        const int saved = SaveDC(dc_);
+        if (!saved) {
+            draw(target);
+            return;
+        }
+        IntersectClipRect(dc_, dirty.left, dirty.top, dirty.right, dirty.bottom);
+        draw(dc_);
+        RestoreDC(dc_, saved);
+        if (!BitBlt(target, dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top,
+                    dc_, dirty.left, dirty.top, SRCCOPY))
+            draw(target);
+    }
+
+private:
+    HDC dc_ = nullptr;
+    HBITMAP bitmap_ = nullptr;
+    HGDIOBJ original_ = nullptr;
+    int width_ = 0, height_ = 0;
+
+    bool ensureSize(HDC target, int width, int height) {
+        if (width <= width_ && height <= height_) return true;
+        if (!dc_) dc_ = CreateCompatibleDC(target);
+        if (!dc_) return false;
+        width = std::max(width, width_);
+        height = std::max(height, height_);
+        const auto bitmap = CreateCompatibleBitmap(target, width, height);
+        if (!bitmap) return false;
+        const auto previous = SelectObject(dc_, bitmap);
+        if (!previous) {
+            DeleteObject(bitmap);
+            return false;
+        }
+        if (bitmap_) DeleteObject(bitmap_);
+        else original_ = previous;
+        bitmap_ = bitmap;
+        width_ = width;
+        height_ = height;
+        return true;
+    }
+};
+
 namespace aa {
 Gdiplus::Color color(COLORREF value) {
     return Gdiplus::Color(255, GetRValue(value), GetGValue(value), GetBValue(value));
@@ -225,6 +286,7 @@ protected:
     UINT dpi_ = 96;
     HFONT heading_ = nullptr, label_ = nullptr, body_ = nullptr, caption_ = nullptr;
     HBRUSH paperBrush_ = CreateSolidBrush(paper);
+    PaintBuffer canvasBuffer_, controlBuffer_;
 
     int px(int value) const { return MulDiv(value, dpi_, 96); }
     RECT rect(int x, int y, int w, int h) const { return {px(x), px(y), px(x + w), px(y + h)}; }
@@ -364,13 +426,21 @@ INT_PTR CALLBACK Dialog::procedure(HWND dialog, UINT message, WPARAM wParam, LPA
     switch (message) {
     case WM_PAINT: {
         PAINTSTRUCT paint{};
-        self->paint(BeginPaint(dialog, &paint));
+        const auto dc = BeginPaint(dialog, &paint);
+        self->canvasBuffer_.paint(dc, paint.rcPaint, [self](HDC buffer) { self->paint(buffer); });
         EndPaint(dialog, &paint);
         return TRUE;
     }
-    case WM_DRAWITEM:
-        self->draw(*reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+    case WM_DRAWITEM: {
+        const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+        self->controlBuffer_.paint(item.hDC, item.rcItem, [self, &item](HDC buffer) {
+            auto buffered = item;
+            buffered.hDC = buffer;
+            self->draw(buffered);
+        });
+        SetWindowLongPtrW(dialog, DWLP_MSGRESULT, TRUE);
         return TRUE;
+    }
     case WM_MOUSEWHEEL:
         return self->wheel(wParam, lParam);
     case WM_KEYDOWN:
@@ -398,6 +468,7 @@ INT_PTR CALLBACK Dialog::procedure(HWND dialog, UINT message, WPARAM wParam, LPA
     case WM_NCLBUTTONDBLCLK:
         return TRUE;
     case WM_ERASEBKGND:
+        SetWindowLongPtrW(dialog, DWLP_MSGRESULT, TRUE);
         return TRUE;
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORSTATIC:
@@ -611,6 +682,16 @@ private:
         return {px(padding), top, right, top + px(rowHeight)};
     }
 
+    void setHover(int index) {
+        if (index == hover_) return;
+        for (const int row : {hover_, index}) {
+            if (row < 0) continue;
+            const auto dirty = rowRect(row);
+            InvalidateRect(hwnd_, &dirty, FALSE);
+        }
+        hover_ = index;
+    }
+
     int indexAt(POINT point) const {
         const RECT first = rowRect(scroll_);
         if (point.x < first.left || point.x >= first.right || point.y < first.top) return -1;
@@ -660,6 +741,7 @@ private:
         const int last = std::min(count(), scroll_ + rows());
         for (int i = scroll_; i < last; ++i) {
             RECT row = rowRect(i);
+            if (!RectVisible(dc, &row)) continue;
             RECT pill = row;
             InflateRect(&pill, -px(2), -px(2));
             if (i == cursor_) round(dc, pill, px(7), selected, selected);
@@ -743,16 +825,11 @@ private:
             }
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd_, 0};
             TrackMouseEvent(&track);
-            const int hot = indexAt(point);
-            if (hot != hover_) {
-                hover_ = hot;
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            }
+            setHover(indexAt(point));
             return true;
         }
         if (message == WM_MOUSELEAVE) {
-            hover_ = -1;
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            setHover(-1);
             return true;
         }
         if (message != WM_LBUTTONDOWN) return true;
@@ -805,6 +882,7 @@ private:
     bool thumbHot_ = false, thumbDrag_ = false;
     int dragOffset_ = 0;
     HWND tip_ = nullptr;
+    PaintBuffer listBuffer_;
 
     int initialFocus() const override { return page_ == Page::Settings ? NavSettings : NavTasks; }
     SIZE designSize() const override { return {width, height}; }
@@ -1154,17 +1232,22 @@ void Settings::changeHover(std::optional<Hit> hit) {
             InvalidateRect(list, &area, FALSE);
         }
     }
+    const auto tipFor = [](const std::optional<Hit>& target) -> std::wstring_view {
+        if (target) {
+            if (target->action == Setting::Restore) return L"恢复";
+            if (target->action == Setting::Delete) return L"永久删除";
+            if (target->action == Setting::Trash) return L"移入回收站";
+        }
+        return L"";
+    };
+    const auto previous = tipFor(hoverRow_);
     hoverRow_ = hit;
-    const wchar_t* label = L"";
-    if (hit) {
-        if (hit->action == Setting::Restore) label = L"恢复";
-        else if (hit->action == Setting::Delete) label = L"永久删除";
-        else if (hit->action == Setting::Trash) label = L"移入回收站";
-    }
+    const auto label = tipFor(hit);
+    if (label == previous) return;
     TOOLINFOW info{sizeof(info)};
     info.hwnd = hwnd_;
     info.uId = reinterpret_cast<UINT_PTR>(list);
-    info.lpszText = const_cast<LPWSTR>(label);
+    info.lpszText = const_cast<LPWSTR>(label.data());
     SendMessageW(tip_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&info));
 }
 
@@ -1244,7 +1327,7 @@ LRESULT CALLBACK Settings::listProc(HWND window, UINT message, WPARAM wParam, LP
     case WM_PAINT: {
         PAINTSTRUCT paint{};
         const auto dc = BeginPaint(window, &paint);
-        self.paintList(dc, paint.rcPaint);
+        self.listBuffer_.paint(dc, paint.rcPaint, [&](HDC buffer) { self.paintList(buffer, paint.rcPaint); });
         EndPaint(window, &paint);
         return 0;
     }
@@ -1593,6 +1676,26 @@ private:
     RECT clearRect() const { return rect(14, 292, 64, 32); }
     RECT todayRect() const { return rect(designWidth - 78, 292, 64, 32); }
 
+    RECT hoverRect() const {
+        if (hoverNav_) return navRect(hoverNav_);
+        if (hoverAction_) return hoverAction_ == 1 ? clearRect() : todayRect();
+        if (!hoverDay_) return {};
+        const int offset = mondayIndex(daysFromCivil(viewYear_, viewMonth_, 1));
+        const int cell = offset + hoverDay_ - 1;
+        return dayRect(cell / 7, cell % 7);
+    }
+
+    void setHover(int nav, int action, int day) {
+        if (nav == hoverNav_ && action == hoverAction_ && day == hoverDay_) return;
+        const auto previous = hoverRect();
+        hoverNav_ = nav;
+        hoverAction_ = action;
+        hoverDay_ = day;
+        const auto current = hoverRect();
+        InvalidateRect(hwnd_, &previous, FALSE);
+        InvalidateRect(hwnd_, &current, FALSE);
+    }
+
     static RECT centered(const RECT& cell, int size) {
         const int cx = (cell.left + cell.right) / 2, cy = (cell.top + cell.bottom) / 2;
         return {cx - size / 2, cy - size / 2, cx + (size + 1) / 2, cy + (size + 1) / 2};
@@ -1653,6 +1756,7 @@ private:
              DT_SINGLELINE | DT_VCENTER | DT_CENTER);
         for (int delta : {-1, 1}) {
             const RECT nav = navRect(delta);
+            if (!RectVisible(dc, &nav)) continue;
             if (hoverNav_ == delta) round(dc, nav, px(8), hover, hover);
             RECT mark = nav;
             InflateRect(&mark, -px(5), -px(5));
@@ -1675,6 +1779,7 @@ private:
                 const int day = row * 7 + col - offset + 1;
                 if (day < 1 || day > count) continue;
                 RECT box = dayRect(row, col);
+                if (!RectVisible(dc, &box)) continue;
                 const bool selected = selectedDay_ && selectedYear_ == viewYear_ &&
                                       selectedMonth_ == viewMonth_ && selectedDay_ == day;
                 const bool today = now.wYear == viewYear_ && now.wMonth == viewMonth_ && now.wDay == day;
@@ -1701,8 +1806,14 @@ private:
             return true;
         }
         if (message == WM_CAPTURECHANGED) return false;
+        if (message == WM_MOUSELEAVE) {
+            setHover(0, 0, 0);
+            return true;
+        }
         const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         if (message == WM_MOUSEMOVE) {
+            TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, hwnd_, 0};
+            TrackMouseEvent(&tracking);
             int nav = 0, action = 0, day = 0;
             const RECT previous = navRect(-1), next = navRect(1), clear = clearRect(), today = todayRect();
             if (PtInRect(&previous, point)) nav = -1;
@@ -1710,11 +1821,7 @@ private:
             else if (PtInRect(&clear, point)) action = 1;
             else if (PtInRect(&today, point)) action = 2;
             else day = dayAt(point);
-            if (nav == hoverNav_ && action == hoverAction_ && day == hoverDay_) return true;
-            hoverNav_ = nav;
-            hoverAction_ = action;
-            hoverDay_ = day;
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            setHover(nav, action, day);
             return true;
         }
         if (message != WM_LBUTTONDOWN) return true;
@@ -1834,7 +1941,7 @@ bool TaskEditor::command(int id, int code) {
                                             reinterpret_cast<LPARAM>(static_cast<Dialog*>(&calendar)));
         if (picked == IDOK) {
             due_ = calendar.picked();
-            InvalidateRect(control(DueDate), nullptr, TRUE);
+            InvalidateRect(control(DueDate), nullptr, FALSE);
         }
         return true;
     }
